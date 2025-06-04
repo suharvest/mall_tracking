@@ -1,0 +1,43 @@
+# 商场摄像头配置
+cameras:
+  north_gate:
+    url: "rtsp://admin:password@10.0.0.11:554/stream1"
+    homography: "configs/homography/north_gate_h.json"
+    fps: 10
+    roi: [[0, 0], [1280, 720]]
+    position: [30.0, 5.0]  # 楼层平面坐标 (x, y) 米
+    rotation: 0.0  # 摄像头角度
+    
+  east_aisle:
+    url: "rtsp://admin:password@10.0.0.12:554/stream1"
+    homography: "configs/homography/east_aisle_h.json"
+    fps: 10
+    roi: [[0, 0], [1280, 720]]
+    position: [45.0, 20.0]
+    rotation: 90.0
+    
+  west_aisle:
+    url: "rtsp://admin:password@10.0.0.13:554/stream1"
+    homography: "configs/homography/west_aisle_h.json"
+    fps: 10
+    roi: [[0, 0], [1280, 720]]
+    position: [15.0, 20.0]
+    rotation: -90.0
+    
+  south_exit:
+    url: "rtsp://admin:password@10.0.0.14:554/stream1"
+    homography: "configs/homography/south_exit_h.json"
+    fps: 10
+    roi: [[0, 0], [1280, 720]]
+    position: [30.0, 35.0]
+    rotation: 180.0
+
+# 楼层布局
+floor_layout:
+  width: 60.0  # 米
+  height: 40.0  # 米
+  zones:
+    entrance: [[25, 0], [35, 10]]
+    retail_north: [[0, 10], [60, 20]]
+    retail_south: [[0, 20], [60, 30]]
+    exit: [[25, 30], [35, 40]]

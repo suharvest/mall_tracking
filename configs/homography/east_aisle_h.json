@@ -1,0 +1,27 @@
+{
+  "camera_id": "east_aisle",
+  "homography_matrix": [
+    [0.05, 0.0, -22.5],
+    [0.0, 0.05, -10.0],
+    [0.0, 0.0, 1.0]
+  ],
+  "reference_points": {
+    "image_points": [
+      [320, 180],
+      [960, 180],
+      [320, 540],
+      [960, 540]
+    ],
+    "world_points": [
+      [40.0, 15.0],
+      [50.0, 15.0],
+      [40.0, 25.0],
+      [50.0, 25.0]
+    ]
+  },
+  "calibration_info": {
+    "date": "2025-06-04",
+    "method": "manual_annotation",
+    "accuracy": "approximate"
+  }
+}
