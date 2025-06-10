@@ -7,6 +7,7 @@ import signal
 from typing import List, Optional
 import subprocess
 import time
+from pathlib import Path
 
 from .utils import get_logger, setup_logging, config_manager
 
@@ -168,7 +169,7 @@ async def run_single_module(module_name: str):
             from .reid.service import main
             await main()
         elif module_name == "project":
-            from .calib.project import main
+            from .calib.project import main  # type: ignore
             await main()
         elif module_name == "analytics":
             from .analytics.core import main
@@ -212,7 +213,9 @@ def main():
     
     # 加载配置
     if args.config:
-        config_manager.load_config(args.config)
+        # 重新指定配置目录
+        config_manager.config_dir = Path(args.config).parent
+        config_manager.reload()
     
     if args.command == "run" or args.command == "start":
         # 启动完整系统

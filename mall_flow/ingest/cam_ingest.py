@@ -36,7 +36,8 @@ class FrameGrabber:
         target_fps: int = 10,
         roi: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
         max_retries: int = 5,
-        retry_delay: float = 2.0
+        retry_delay: float = 2.0,
+        loop: bool = False
     ):
         self.camera_id = camera_id
         self.rtsp_url = rtsp_url
@@ -44,6 +45,7 @@ class FrameGrabber:
         self.roi = roi
         self.max_retries = max_retries
         self.retry_delay = retry_delay
+        self.loop = loop
         
         self.logger = get_logger(f"frame_grab.{camera_id}")
         self.metrics_logger = MetricsLogger(f"frame_grab.{camera_id}")
@@ -117,9 +119,16 @@ class FrameGrabber:
                 ret, frame = self.cap.read()
                 
             if not ret or frame is None:
-                self.error_count += 1
-                self.logger.warning("读取帧失败")
-                return None
+                # 如果是视频文件且支持循环播放，重新开始
+                if self.loop and not self.rtsp_url.startswith("rtsp://"):
+                    self.logger.info(f"视频结束，重新循环播放: {self.camera_id}")
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ret, frame = self.cap.read()
+                    
+                if not ret or frame is None:
+                    self.error_count += 1
+                    self.logger.warning("读取帧失败")
+                    return None
             
             # ROI裁剪
             if self.roi:
@@ -228,7 +237,8 @@ class CameraIngestor:
                 camera_id=camera_id,
                 rtsp_url=config["url"],
                 target_fps=config.get("fps", 10),
-                roi=roi
+                roi=roi,
+                loop=config.get("loop", False)
             )
             
             self.grabbers[camera_id] = grabber
@@ -237,8 +247,22 @@ class CameraIngestor:
         """启动采集"""
         self.logger.info("启动摄像头采集器")
         
-        # 绑定ZMQ socket
-        self.zmq_socket.bind(self.zmq_uri)
+        # 绑定ZMQ socket（带重试机制）
+        try:
+            self.zmq_socket.bind(self.zmq_uri)
+        except zmq.ZMQError as e:
+            if "Address already in use" in str(e) or "Address in use" in str(e):
+                self.logger.warning(f"地址已被占用，尝试清理: {self.zmq_uri}")
+                # 尝试使用不同端口或清理
+                import os
+                zmq_path = self.zmq_uri.replace("ipc://", "")
+                if os.path.exists(zmq_path):
+                    os.remove(zmq_path)
+                    self.logger.info(f"删除ZMQ文件: {zmq_path}")
+                    time.sleep(0.5)
+                    self.zmq_socket.bind(self.zmq_uri)
+            else:
+                raise e
         
         # 设置摄像头
         self.setup_cameras()
@@ -293,35 +317,57 @@ class CameraIngestor:
         """单个摄像头采集循环"""
         grabber = self.grabbers[camera_id]
         target_interval = 1.0 / grabber.target_fps
+        consecutive_errors = 0
+        
+        self.logger.info(f"启动摄像头 {camera_id} 采集循环")
         
         while self.running:
-            loop_start = time.time()
-            
-            # 检查连接状态
-            if not grabber.connected:
-                if not grabber.auto_reconnect():
-                    time.sleep(5.0)
-                    continue
-            
-            # 抓取帧
-            frame_data = grabber.grab_frame()
-            if frame_data:
-                # 发送到ZMQ
-                self._send_frame(frame_data)
-            else:
-                # 检查错误率
-                error_rate = grabber.get_error_rate()
-                if error_rate > 0.1:  # 错误率超过10%
-                    grabber.metrics_logger.log_error_rate(camera_id, error_rate)
+            try:
+                loop_start = time.time()
+                
+                # 检查连接状态
+                if not grabber.connected:
+                    self.logger.warning(f"摄像头 {camera_id} 未连接，尝试重连")
                     if not grabber.auto_reconnect():
+                        self.logger.error(f"摄像头 {camera_id} 重连失败，等待重试")
                         time.sleep(5.0)
                         continue
-            
-            # 控制帧率
-            elapsed = time.time() - loop_start
-            sleep_time = target_interval - elapsed
-            if sleep_time > 0:
-                time.sleep(sleep_time)
+                    self.logger.info(f"摄像头 {camera_id} 重连成功")
+                
+                # 抓取帧
+                frame_data = grabber.grab_frame()
+                if frame_data:
+                    # 发送到ZMQ
+                    self._send_frame(frame_data)
+                    consecutive_errors = 0  # 重置错误计数
+                else:
+                    consecutive_errors += 1
+                    self.logger.warning(f"摄像头 {camera_id} 抓取帧失败，连续错误: {consecutive_errors}")
+                    
+                    # 连续错误过多时重连
+                    if consecutive_errors >= 10:
+                        self.logger.error(f"摄像头 {camera_id} 连续错误过多，强制重连")
+                        grabber.connected = False
+                        consecutive_errors = 0
+                        continue
+                
+                # 控制帧率
+                elapsed = time.time() - loop_start
+                sleep_time = target_interval - elapsed
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                    
+            except Exception as e:
+                self.logger.error(f"摄像头 {camera_id} 采集循环异常: {e}")
+                consecutive_errors += 1
+                time.sleep(1.0)
+                
+                # 异常过多时退出循环
+                if consecutive_errors >= 20:
+                    self.logger.error(f"摄像头 {camera_id} 异常过多，停止采集")
+                    break
+        
+        self.logger.info(f"摄像头 {camera_id} 采集循环结束")
     
     def _send_frame(self, frame_data: FrameData) -> None:
         """发送帧数据到ZMQ"""

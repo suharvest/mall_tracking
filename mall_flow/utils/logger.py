@@ -6,7 +6,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 
 class JSONFormatter(logging.Formatter):
@@ -22,13 +22,13 @@ class JSONFormatter(logging.Formatter):
         
         # 添加额外的字段
         if hasattr(record, "cam"):
-            log_entry["cam"] = record.cam
+            log_entry["cam"] = getattr(record, "cam", None)
         if hasattr(record, "fps"):
-            log_entry["fps"] = record.fps
+            log_entry["fps"] = getattr(record, "fps", None)
         if hasattr(record, "queue_lag_ms"):
-            log_entry["queue_lag_ms"] = record.queue_lag_ms
+            log_entry["queue_lag_ms"] = getattr(record, "queue_lag_ms", None)
         if hasattr(record, "error_rate"):
-            log_entry["error_rate"] = record.error_rate
+            log_entry["error_rate"] = getattr(record, "error_rate", None)
             
         # 添加异常信息
         if record.exc_info:
@@ -39,7 +39,7 @@ class JSONFormatter(logging.Formatter):
 
 def setup_logging(
     log_level: str = "INFO",
-    log_dir: Optional[str] = None,
+    log_dir: Optional[Union[str, Path]] = None,
     module_name: str = "mall_flow"
 ) -> None:
     """设置日志系统"""
@@ -47,11 +47,11 @@ def setup_logging(
     
     # 创建日志目录
     if log_dir is None:
-        log_dir = Path("logs") / datetime.now().strftime("%Y-%m-%d")
+        log_dir_path = Path("logs") / datetime.now().strftime("%Y-%m-%d")
     else:
-        log_dir = Path(log_dir)
+        log_dir_path = Path(log_dir)
     
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir_path.mkdir(parents=True, exist_ok=True)
     
     # 配置根日志器
     root_logger = logging.getLogger()
@@ -63,7 +63,7 @@ def setup_logging(
     
     # JSON 文件处理器
     file_handler = logging.FileHandler(
-        log_dir / f"{module_name}.log",
+        log_dir_path / f"{module_name}.log",
         encoding="utf-8"
     )
     file_handler.setFormatter(JSONFormatter())

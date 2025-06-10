@@ -182,10 +182,21 @@ class APIGateway:
     def _setup_database(self) -> None:
         """设置数据库连接"""
         try:
-            self.db_conn = duckdb.connect(self.db_path)
-            self.logger.info("数据库连接已建立")
+            # 使用只读连接避免锁冲突
+            self.db_conn = duckdb.connect(self.db_path, read_only=True)
+            self.logger.info("数据库只读连接已建立")
         except Exception as e:
             self.logger.error(f"数据库连接失败: {e}")
+            # 如果只读连接失败，尝试创建临时连接
+            try:
+                # 创建新的临时数据库路径
+                import tempfile
+                temp_db = tempfile.mktemp(suffix='.duckdb')
+                self.db_conn = duckdb.connect(temp_db)
+                self.logger.warning(f"使用临时数据库: {temp_db}")
+            except Exception as e2:
+                self.logger.error(f"临时数据库创建失败: {e2}")
+                self.db_conn = None
     
     def _data_loop(self) -> None:
         """数据接收循环"""
@@ -199,8 +210,17 @@ class APIGateway:
                     self.latest_update_time = time.time()
                     self.total_messages_received += 1
                     
-                    # 广播到WebSocket
-                    asyncio.create_task(self._broadcast_analytics(analytics_data))
+                    # 广播到WebSocket（线程安全方式）
+                    if hasattr(asyncio, '_get_running_loop'):
+                        try:
+                            loop = asyncio._get_running_loop()
+                            if loop:
+                                asyncio.run_coroutine_threadsafe(
+                                    self._broadcast_analytics(analytics_data), loop
+                                )
+                        except RuntimeError:
+                            # 没有运行的事件循环，跳过广播
+                            pass
                     
             except zmq.Again:
                 continue

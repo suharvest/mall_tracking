@@ -1,27 +1,47 @@
 {
   "camera_id": "south_exit",
-  "homography_matrix": [
-    [0.05, 0.0, -15.0],
-    [0.0, 0.05, -17.5],
-    [0.0, 0.0, 1.0]
-  ],
-  "reference_points": {
+  "description": "\u5355\u5e94\u77e9\u9635\u914d\u7f6e\u6587\u4ef6 - south_exit",
+  "control_points": {
     "image_points": [
-      [320, 180],
-      [960, 180],
-      [320, 540],
-      [960, 540]
+      [
+        320,
+        180
+      ],
+      [
+        960,
+        180
+      ],
+      [
+        960,
+        540
+      ],
+      [
+        320,
+        540
+      ]
     ],
     "world_points": [
-      [25.0, 30.0],
-      [35.0, 30.0],
-      [25.0, 40.0],
-      [35.0, 40.0]
+      [
+        25,
+        30
+      ],
+      [
+        35,
+        30
+      ],
+      [
+        35,
+        40
+      ],
+      [
+        25,
+        40
+      ]
     ]
   },
   "calibration_info": {
     "date": "2025-06-04",
-    "method": "manual_annotation",
-    "accuracy": "approximate"
+    "method": "manual_control_points",
+    "accuracy": "demo_level"
   }
 }

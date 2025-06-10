@@ -94,8 +94,27 @@ class KalmanFilter:
     
     def predict(self) -> np.ndarray:
         """预测下一个状态"""
+        # 添加数值稳定性检查
+        if np.any(np.isnan(self.state)) or np.any(np.isinf(self.state)):
+            self.state = np.zeros(8)
+        
+        if np.any(np.isnan(self.covariance)) or np.any(np.isinf(self.covariance)):
+            self.covariance = np.eye(8) * 1000
+        
         self.state = self.F @ self.state
-        self.covariance = self.F @ self.covariance @ self.F.T + self.Q
+        
+        # 安全的协方差更新
+        try:
+            self.covariance = self.F @ self.covariance @ self.F.T + self.Q
+            # 确保协方差矩阵是正定的
+            self.covariance = (self.covariance + self.covariance.T) / 2
+            eigenvals = np.linalg.eigvals(self.covariance)
+            if np.any(eigenvals <= 0):
+                self.covariance += np.eye(8) * 1e-6
+        except:
+            # 如果计算失败，重置协方差矩阵
+            self.covariance = np.eye(8) * 1000
+            
         return self.state[:4]  # 返回 [x, y, w, h]
     
     def update(self, measurement: np.ndarray) -> None:

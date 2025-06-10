@@ -100,8 +100,8 @@ class FeatureExtractor:
         image = (image - self.mean) / self.std
         
         # 转换为tensor
-        image = torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0)
-        return image.to(self.device)
+        image_tensor = torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0)
+        return image_tensor.to(self.device)
     
     def extract_from_bbox(
         self, 
@@ -172,7 +172,9 @@ class FaissIndex:
         
         # 创建索引
         if index_type == "HNSW":
-            self.index = faiss.IndexHNSWFlat(feature_dim)
+            # Faiss HNSW索引，M是连接数参数
+            M = 16  # HNSW连接数
+            self.index = faiss.IndexHNSWFlat(feature_dim, M)
             self.index.hnsw.efConstruction = 64
             self.index.hnsw.efSearch = 32
         else:
@@ -199,8 +201,8 @@ class FaissIndex:
             self.id_to_idx[global_id] = len(self.features) - 1
             
             # 添加到索引
-            feature_2d = feature.reshape(1, -1)
-            self.index.add(feature_2d)
+            feature_2d = feature.reshape(1, -1).astype(np.float32)
+            self.index.add(feature_2d)  # type: ignore
     
     def search(
         self, 
@@ -213,8 +215,11 @@ class FaissIndex:
             return []
         
         try:
-            query_2d = query_feature.reshape(1, -1)
-            distances, indices = self.index.search(query_2d, min(k, len(self.features)))
+            query_2d = query_feature.reshape(1, -1).astype(np.float32)
+            k_actual = min(k, len(self.features))
+            if k_actual == 0:
+                return []
+            distances, indices = self.index.search(query_2d, k_actual)  # type: ignore
             
             results = []
             for dist, idx in zip(distances[0], indices[0]):
@@ -258,7 +263,8 @@ class FaissIndex:
         
         # 重建索引
         if self.index_type == "HNSW":
-            self.index = faiss.IndexHNSWFlat(self.feature_dim)
+            M = 16  # HNSW连接数
+            self.index = faiss.IndexHNSWFlat(self.feature_dim, M)
             self.index.hnsw.efConstruction = 64
             self.index.hnsw.efSearch = 32
         else:
@@ -266,8 +272,8 @@ class FaissIndex:
         
         # 添加特征
         if len(self.features) > 0:
-            features_array = np.vstack(self.features)
-            self.index.add(features_array)
+            features_array = np.vstack(self.features).astype(np.float32)
+            self.index.add(features_array)  # type: ignore
     
     def get_stats(self) -> Dict[str, Any]:
         """获取统计信息"""
@@ -426,7 +432,10 @@ class GlobalTracker:
             alpha = 0.7  # 新特征权重
             global_track.feature = (alpha * feature + 
                                    (1 - alpha) * global_track.feature)
-            global_track.feature = global_track.feature / np.linalg.norm(global_track.feature)
+            # 归一化
+            norm = np.linalg.norm(global_track.feature)
+            if norm > 0:
+                global_track.feature = global_track.feature / norm
             
             # 更新索引
             faiss_index.add_feature(best_global_id, global_track.feature)
@@ -580,19 +589,26 @@ class ReIDService:
         while self.running:
             try:
                 if self.frame_subscriber.poll(timeout=1000):
-                    topic, data = self.frame_subscriber.recv_multipart(zmq.NOBLOCK)
+                    parts = self.frame_subscriber.recv_multipart(zmq.NOBLOCK)
                     
-                    frame_data = msgpack.unpackb(data)
-                    camera_id = frame_data["camera_id"]
-                    
-                    # 缓存最新帧
-                    self.frame_cache[camera_id] = frame_data["jpeg_data"]
-                    self.cache_timestamps[camera_id] = frame_data["timestamp"]
+                    if len(parts) >= 2:
+                        topic = parts[0]
+                        data = parts[1]
+                        
+                        frame_data = msgpack.unpackb(data)
+                        camera_id = frame_data["camera_id"]
+                        
+                        # 缓存最新帧
+                        self.frame_cache[camera_id] = frame_data["jpeg_data"]
+                        self.cache_timestamps[camera_id] = frame_data["timestamp"]
+                    else:
+                        self.logger.warning(f"收到格式错误的帧消息，部分数: {len(parts)}")
                     
             except zmq.Again:
                 continue
             except Exception as e:
                 self.logger.error(f"帧缓存异常: {e}")
+                time.sleep(0.1)
     
     def _processing_loop(self) -> None:
         """处理循环"""

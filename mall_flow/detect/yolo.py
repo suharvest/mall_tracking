@@ -95,6 +95,10 @@ class YOLODetector:
     
     def _warmup(self) -> None:
         """模型预热"""
+        if self.model is None:
+            self.logger.warning("模型未加载，跳过预热")
+            return
+            
         self.logger.info("模型预热中...")
         
         # 创建虚拟输入
@@ -247,7 +251,7 @@ class PersonDetector:
         self.zmq_subscriber.connect(self.zmq_uri)
         self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frame.")  # 订阅所有帧
         
-        # 绑定发布器
+        # 绑定发布器（使用不同的端口）
         pub_uri = self.zmq_uri.replace("mall.zmq", "detections.zmq")
         self.zmq_publisher.bind(pub_uri)
         
@@ -283,10 +287,47 @@ class PersonDetector:
             try:
                 # 接收帧数据
                 if self.zmq_subscriber.poll(timeout=1000):  # 1秒超时
-                    topic, data = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                    try:
+                        parts = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                        
+                        if len(parts) < 2:
+                            self.logger.warning(f"收到不完整的ZMQ消息: {len(parts)} 部分")
+                            continue
+                        
+                        topic, data = parts[0], parts[1]
+                        
+                        # 检查数据长度 - msgpack序列化的帧数据应该至少几KB
+                        if len(data) < 1000:  # 合理的最小长度
+                            self.logger.warning(f"数据太短，可能不完整: {len(data)} bytes，跳过")
+                            continue
+                        
+                        # 安全解包数据
+                        try:
+                            frame_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
+                        except (msgpack.exceptions.ExtraData, msgpack.exceptions.UnpackException) as e:
+                            self.logger.warning(f"msgpack解包失败: {e}, 数据长度: {len(data)}")
+                            # 尝试清理接收缓冲区
+                            while self.zmq_subscriber.poll(timeout=10):
+                                try:
+                                    self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                                except zmq.Again:
+                                    break
+                            continue
+                        except Exception as e:
+                            self.logger.error(f"未知解包错误: {e}")
+                            continue
+                    except zmq.Again:
+                        continue
+                    except Exception as e:
+                        self.logger.error(f"接收ZMQ消息失败: {e}")
+                        continue
                     
-                    # 解包数据
-                    frame_data = msgpack.unpackb(data)
+                    # 验证数据完整性
+                    required_fields = ["camera_id", "timestamp", "frame_number", "jpeg_data", "width", "height"]
+                    if not all(field in frame_data for field in required_fields):
+                        missing = [f for f in required_fields if f not in frame_data]
+                        self.logger.warning(f"帧数据缺少字段: {missing}")
+                        continue
                     
                     # 检测
                     detections = self.detector.detect_from_jpeg(frame_data["jpeg_data"])

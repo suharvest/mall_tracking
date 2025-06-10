@@ -12,12 +12,14 @@ import cv2
 import numpy as np
 
 import sys
-import os
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pathlib import Path
 
-from mall_flow.detect.yolo import YOLODetector
+# 添加项目路径
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from mall_flow.detect.yolo import YOLODetector, Detection
 from mall_flow.track.bytetrack import ByteTracker
-from mall_flow.reid.service import ReIDFeatureExtractor
+from mall_flow.reid.service import FeatureExtractor
 from mall_flow.utils import get_logger, Timer
 
 
@@ -63,12 +65,13 @@ class BenchmarkRunner:
         self.logger.info(f"开始检测基准测试，迭代次数: {iterations}")
         
         # 初始化检测器
-        self.detector = YOLODetector()
+        self.detector = YOLODetector("yolov8n.pt")
+        self.detector.load_model()  # 加载模型
         
         # 预热
         for _ in range(5):
             test_img = self.test_images[0]
-            await self.detector.detect(test_img)
+            detections = self.detector.detect(test_img)
         
         # 基准测试
         times = []
@@ -83,7 +86,7 @@ class BenchmarkRunner:
             
             # 计时检测
             with Timer() as timer:
-                detections = await self.detector.detect(test_img)
+                detections = self.detector.detect(test_img)
             
             times.append(timer.elapsed_ms)
             
@@ -113,7 +116,7 @@ class BenchmarkRunner:
         self.logger.info(f"开始追踪基准测试，迭代次数: {iterations}")
         
         # 初始化追踪器
-        self.tracker = ByteTracker()
+        self.tracker = ByteTracker("benchmark")
         
         # 模拟检测结果
         def create_mock_detections(frame_idx: int):
@@ -127,11 +130,12 @@ class BenchmarkRunner:
                 x2 = x1 + np.random.randint(50, 150)
                 y2 = y1 + np.random.randint(100, 220)
                 
-                detection = {
-                    "bbox": [x1, y1, x2, y2],
-                    "confidence": np.random.uniform(0.3, 0.9),
-                    "class_id": 0  # person
-                }
+                detection = Detection(
+                    bbox=(float(x1), float(y1), float(x2), float(y2)),
+                    confidence=float(np.random.uniform(0.3, 0.9)),
+                    class_id=0,  # person
+                    class_name="person"
+                )
                 detections.append(detection)
             
             return detections
@@ -143,7 +147,7 @@ class BenchmarkRunner:
             detections = create_mock_detections(i)
             
             with Timer() as timer:
-                tracks = self.tracker.update(detections)
+                tracks = self.tracker.update(detections, timestamp=time.time(), frame_number=i)
             
             times.append(timer.elapsed_ms)
             
@@ -168,7 +172,7 @@ class BenchmarkRunner:
         self.logger.info(f"开始重识别基准测试，迭代次数: {iterations}")
         
         # 初始化重识别
-        self.reid_extractor = ReIDFeatureExtractor()
+        self.reid_extractor = FeatureExtractor()
         
         # 创建测试人体区域
         test_crops = []
@@ -179,16 +183,22 @@ class BenchmarkRunner:
         
         # 预热
         for _ in range(5):
-            await self.reid_extractor.extract_features(test_crops[0])
+            # 模拟边界框
+            h, w = test_crops[0].shape[:2]
+            bbox = (0, 0, w, h)
+            self.reid_extractor.extract_from_bbox(test_crops[0], bbox)
         
         # 基准测试
         times = []
         
         for i in range(iterations):
             crop = test_crops[i]
+            # 模拟边界框
+            h, w = crop.shape[:2]
+            bbox = (0, 0, w, h)
             
             with Timer() as timer:
-                features = await self.reid_extractor.extract_features(crop)
+                features = self.reid_extractor.extract_from_bbox(crop, bbox)
             
             times.append(timer.elapsed_ms)
             
@@ -214,11 +224,12 @@ class BenchmarkRunner:
         
         # 初始化所有组件
         if not self.detector:
-            self.detector = YOLODetector()
+            self.detector = YOLODetector("yolov8n.pt")
+            self.detector.load_model()
         if not self.tracker:
-            self.tracker = ByteTracker()
+            self.tracker = ByteTracker("benchmark")
         if not self.reid_extractor:
-            self.reid_extractor = ReIDFeatureExtractor()
+            self.reid_extractor = FeatureExtractor()
         
         # 基准测试
         e2e_times = []
@@ -232,24 +243,24 @@ class BenchmarkRunner:
                 
                 # 检测阶段
                 with Timer() as det_timer:
-                    detections = await self.detector.detect(test_img)
+                    detections = self.detector.detect(test_img)
                 stage_times["detect"].append(det_timer.elapsed_ms)
                 
                 # 追踪阶段
                 with Timer() as trk_timer:
-                    tracks = self.tracker.update(detections)
+                    tracks = self.tracker.update(detections, timestamp=time.time(), frame_number=i)
                 stage_times["track"].append(trk_timer.elapsed_ms)
                 
                 # 重识别阶段（仅处理部分轨迹）
                 reid_time = 0
                 if tracks:
                     for track in tracks[:2]:  # 最多处理2个轨迹
-                        if track.get("bbox"):
-                            x1, y1, x2, y2 = track["bbox"]
+                        if hasattr(track, 'bbox') and track.bbox:
+                            x1, y1, x2, y2 = track.bbox
                             crop = test_img[int(y1):int(y2), int(x1):int(x2)]
                             if crop.size > 0:
                                 with Timer() as reid_timer:
-                                    features = await self.reid_extractor.extract_features(crop)
+                                    features = self.reid_extractor.extract_from_bbox(crop, (0, 0, crop.shape[1], crop.shape[0]))
                                 reid_time += reid_timer.elapsed_ms
                 
                 stage_times["reid"].append(reid_time)
@@ -334,6 +345,9 @@ async def main():
     
     runner = BenchmarkRunner()
     
+    # 初始化结果
+    results = {}
+    
     if args.module == "all":
         results = await runner.run_all_benchmarks(args.iterations)
     elif args.module == "detect":
@@ -344,6 +358,8 @@ async def main():
         results = {"reid": await runner.benchmark_reid(args.iterations)}
     elif args.module == "e2e":
         results = {"end_to_end": await runner.benchmark_end_to_end(args.iterations)}
+    else:
+        results = {"error": f"未知的模块: {args.module}"}
     
     # 输出结果
     import json
