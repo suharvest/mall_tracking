@@ -122,9 +122,18 @@ class FrameGrabber:
                 # 如果是视频文件且支持循环播放，重新开始
                 if self.loop and not self.rtsp_url.startswith("rtsp://"):
                     self.logger.info(f"视频结束，重新循环播放: {self.camera_id}")
-                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    # 重新创建VideoCapture对象，确保正确重置
+                    self.cap.release()
+                    self.cap = cv2.VideoCapture(self.rtsp_url)
+                    self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    self.cap.set(cv2.CAP_PROP_FPS, self.target_fps)
                     ret, frame = self.cap.read()
                     
+                    if ret and frame is not None:
+                        self.logger.info(f"循环播放重置成功: {self.camera_id}")
+                    else:
+                        self.logger.error(f"循环播放重置失败: {self.camera_id}")
+                        
                 if not ret or frame is None:
                     self.error_count += 1
                     self.logger.warning("读取帧失败")

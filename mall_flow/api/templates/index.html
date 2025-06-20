@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mall Flow - 实时人流追踪系统</title>
+    <link rel="stylesheet" href="/static/css/main.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <h1>🏢 Mall Flow - 实时人流追踪系统</h1>
+            <div class="status-indicators">
+                <div class="status-item">
+                    <span class="status-dot" id="connection-status"></span>
+                    <span>连接状态</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-value" id="total-people">0</span>
+                    <span>总人数</span>
+                </div>
+                <div class="status-item">
+                    <span class="status-value" id="active-tracks">0</span>
+                    <span>活跃轨迹</span>
+                </div>
+            </div>
+        </header>
+
+        <div class="main-content">
+            <!-- 视频流区域 -->
+            <div class="video-section">
+                <h2>📹 实时视频流</h2>
+                <div class="video-grid" id="video-grid">
+                    <!-- 视频流将通过JavaScript动态生成 -->
+                </div>
+            </div>
+
+            <!-- 地图轨迹区域 -->
+            <div class="map-section">
+                <h2>🗺️ 轨迹地图</h2>
+                <div class="map-container">
+                    <canvas id="trajectory-map" width="800" height="600"></canvas>
+                    <div class="map-controls">
+                        <button id="clear-trajectories" class="btn">清除轨迹</button>
+                        <button id="toggle-heatmap" class="btn">热力图</button>
+                        <label>
+                            轨迹长度: <input type="range" id="trajectory-length" min="10" max="100" value="50">
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 分析统计区域 -->
+            <div class="analytics-section">
+                <h2>📊 实时分析</h2>
+                <div class="analytics-grid">
+                    <div class="metric-card">
+                        <h3>人流量统计</h3>
+                        <canvas id="flow-chart" width="400" height="200"></canvas>
+                    </div>
+                    <div class="metric-card">
+                        <h3>热点区域</h3>
+                        <div id="hotspots-list"></div>
+                    </div>
+                    <div class="metric-card">
+                        <h3>驻留事件</h3>
+                        <div id="residence-events"></div>
+                    </div>
+                    <div class="metric-card">
+                        <h3>系统状态</h3>
+                        <div id="system-stats"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/js/main.js"></script>
+</body>
+</html>

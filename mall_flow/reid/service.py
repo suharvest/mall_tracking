@@ -521,9 +521,8 @@ class ReIDService:
         """启动ReID服务"""
         self.logger.info("启动ReID服务")
         
-        # 连接ZMQ
-        track_uri = self.zmq_uri.replace("mall.zmq", "tracks.zmq")
-        self.zmq_subscriber.connect(track_uri)
+        # 连接ZMQ - 直接连接到主ZMQ端口接收tracks数据
+        self.zmq_subscriber.connect(self.zmq_uri)
         self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")
         
         # 同时订阅帧数据用于特征提取
@@ -596,7 +595,10 @@ class ReIDService:
                         data = parts[1]
                         
                         frame_data = msgpack.unpackb(data)
-                        camera_id = frame_data["camera_id"]
+                        topic_str = topic.decode()
+                        if not topic_str.startswith("frame."):
+                            continue
+                        camera_id = topic_str.split(".", 1)[1]
                         
                         # 缓存最新帧
                         self.frame_cache[camera_id] = frame_data["jpeg_data"]
@@ -616,10 +618,16 @@ class ReIDService:
             try:
                 # 接收轨迹数据
                 if self.zmq_subscriber.poll(timeout=1000):
-                    topic, data = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                    parts = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                    if len(parts) < 2:
+                        continue
+                    topic, data = parts[0], parts[1]
                     
                     track_data = msgpack.unpackb(data)
-                    camera_id = track_data["camera_id"]
+                    topic_str = topic.decode()
+                    if not topic_str.startswith("tracks."):
+                        continue
+                    camera_id = topic_str.split(".", 1)[1]
                     
                     # 处理每个轨迹
                     global_tracks = []

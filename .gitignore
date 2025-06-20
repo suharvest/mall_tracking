@@ -1,0 +1,11 @@
+data/
+*.pyc
+*.log
+__pycache__/
+mall_flow/utils/__pycache__/__init__.cpython-312.pyc
+mall_flow/utils/__pycache__/logger.cpython-312.pyc
+benchmark_results.json
+mall_flow/utils/__pycache__/__init__.cpython-312.pyc
+mall_flow/utils/__pycache__/logger.cpython-312.pyc
+mall_flow/utils/__pycache__/logger.cpython-312.pyc
+mall_flow/utils/__pycache__/__init__.cpython-312.pyc

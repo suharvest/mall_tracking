@@ -9,9 +9,11 @@ from datetime import datetime, timedelta
 import zmq
 import msgpack
 import duckdb
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
 
@@ -129,6 +131,8 @@ class APIGateway:
         # 最新数据缓存
         self.latest_analytics: Optional[Dict[str, Any]] = None
         self.latest_update_time = 0.0
+        self.latest_detections: Dict[str, Any] = {}
+        self.latest_frames: Dict[str, Any] = {}
         
         # 运行控制
         self.running = False
@@ -145,10 +149,29 @@ class APIGateway:
         # 初始化数据库
         self._setup_database()
         
-        # 连接ZMQ
-        analytics_uri = self.zmq_uri.replace("mall.zmq", "analytics.zmq")
-        self.zmq_subscriber.connect(analytics_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"analytics.results")
+        # 连接ZMQ - 订阅多个话题
+        self.zmq_subscriber.connect(self.zmq_uri)
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.")
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frame.")  # 注意：是frame不是frames
+        
+        # 订阅坐标数据
+        try:
+            coord_uri = self.zmq_uri.replace("mall.zmq", "coordinates.zmq")
+            self.zmq_coord_subscriber = self.zmq_context.socket(zmq.SUB)
+            self.zmq_coord_subscriber.connect(coord_uri)
+            self.zmq_coord_subscriber.setsockopt(zmq.SUBSCRIBE, b"coordinates.")
+        except:
+            self.zmq_coord_subscriber = None
+        
+        # 如果有analytics服务，也订阅
+        try:
+            analytics_uri = self.zmq_uri.replace("mall.zmq", "analytics.zmq")
+            analytics_sub = self.zmq_context.socket(zmq.SUB)
+            analytics_sub.connect(analytics_uri)
+            analytics_sub.setsockopt(zmq.SUBSCRIBE, b"analytics.results")
+        except:
+            pass
         
         # 启动数据接收线程
         self.running = True
@@ -202,37 +225,133 @@ class APIGateway:
         """数据接收循环"""
         while self.running:
             try:
-                if self.zmq_subscriber.poll(timeout=1000):
-                    topic, data = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                # 检查常规数据
+                if self.zmq_subscriber.poll(timeout=100):
+                    parts = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
+                    if len(parts) < 2:
+                        continue
+                    topic, data = parts[0], parts[1]
+                    topic_str = topic.decode()
                     
-                    analytics_data = msgpack.unpackb(data)
-                    self.latest_analytics = analytics_data
-                    self.latest_update_time = time.time()
-                    self.total_messages_received += 1
+                    try:
+                        message_data = msgpack.unpackb(data, strict_map_key=False)
+                        self.total_messages_received += 1
+                    except (msgpack.exceptions.ExtraData, ValueError) as e:
+                        self.logger.warning(f"消息解包失败 {topic_str}: {e}")
+                        continue
                     
-                    # 广播到WebSocket（线程安全方式）
-                    if hasattr(asyncio, '_get_running_loop'):
+                    # 根据话题类型处理数据
+                    if topic_str.startswith("detections."):
+                        camera_id = topic_str.split(".", 1)[1]
+                        self.latest_detections[camera_id] = message_data
+                        self._broadcast_data("detection_update", {
+                            "camera_id": camera_id,
+                            "detections": message_data.get("detections", [])
+                        })
+                    
+                    elif topic_str.startswith("tracks."):
+                        camera_id = topic_str.split(".", 1)[1]
+                        tracks = message_data.get("tracks", [])
+                        
+                        # 转换bbox到位置点
+                        positions = []
+                        for track in tracks:
+                            if "bbox" in track:
+                                bbox = track["bbox"]
+                                # 计算bbox中心点
+                                center_x = (bbox[0] + bbox[2]) / 2
+                                center_y = (bbox[1] + bbox[3]) / 2
+                                
+                                # 创建位置数据 (简化版，暂时使用像素坐标)
+                                position = {
+                                    "global_id": track.get("track_id", 0),
+                                    "x": center_x / 10,  # 简单缩放到地图坐标
+                                    "y": center_y / 10,
+                                    "timestamp": track.get("timestamp", time.time()),
+                                    "confidence": track.get("confidence", 0.0),
+                                    "camera_id": camera_id
+                                }
+                                positions.append(position)
+                        
+                        if positions:
+                            self._broadcast_data("trajectory_update", {
+                                "camera_id": camera_id,
+                                "positions": positions
+                            })
+                    
+                    elif topic_str.startswith("frame."):
+                        camera_id = topic_str.split(".", 1)[1]
+                        # 存储帧数据，转换为base64格式供API使用
+                        if "jpeg_data" in message_data:
+                            import base64
+                            frame_b64 = base64.b64encode(message_data["jpeg_data"]).decode('utf-8')
+                            self.latest_frames[camera_id] = {
+                                "timestamp": message_data.get("timestamp", time.time()),
+                                "frame": frame_b64,
+                                "width": message_data.get("width", 0),
+                                "height": message_data.get("height", 0)
+                            }
+                        # 不广播帧数据，太大了
+                    
+                    elif topic_str == "analytics.results":
+                        self.latest_analytics = message_data
+                        self.latest_update_time = time.time()
+                        self._broadcast_data("analytics_update", message_data)
+                
+                # 检查坐标数据
+                if self.zmq_coord_subscriber and self.zmq_coord_subscriber.poll(timeout=100):
+                    try:
+                        parts = self.zmq_coord_subscriber.recv_multipart(zmq.NOBLOCK)
+                        if len(parts) < 2:
+                            continue
+                        topic, data = parts[0], parts[1]
+                        topic_str = topic.decode()
+                        
                         try:
-                            loop = asyncio._get_running_loop()
-                            if loop:
-                                asyncio.run_coroutine_threadsafe(
-                                    self._broadcast_analytics(analytics_data), loop
-                                )
-                        except RuntimeError:
-                            # 没有运行的事件循环，跳过广播
-                            pass
+                            coord_data = msgpack.unpackb(data, strict_map_key=False)
+                        except (msgpack.exceptions.ExtraData, ValueError) as e:
+                            self.logger.warning(f"坐标消息解包失败 {topic_str}: {e}")
+                            continue
+                        
+                        if topic_str.startswith("coordinates."):
+                            camera_id = topic_str.split(".", 1)[1]
+                            positions = coord_data.get("positions", [])
+                            
+                            # 直接使用世界坐标数据
+                            if positions:
+                                self._broadcast_data("trajectory_update", {
+                                    "camera_id": camera_id,
+                                    "positions": positions
+                                })
+                    except zmq.Again:
+                        pass
+                    except Exception as e:
+                        self.logger.error(f"坐标数据接收异常: {e}")
                     
             except zmq.Again:
                 continue
             except Exception as e:
                 self.logger.error(f"数据接收异常: {e}")
     
-    async def _broadcast_analytics(self, analytics_data: Dict[str, Any]) -> None:
-        """广播分析数据到WebSocket"""
+    def _broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
+        """广播数据到WebSocket（线程安全）"""
+        if hasattr(asyncio, '_get_running_loop'):
+            try:
+                loop = asyncio._get_running_loop()
+                if loop:
+                    asyncio.run_coroutine_threadsafe(
+                        self._async_broadcast_data(data_type, data), loop
+                    )
+            except RuntimeError:
+                # 没有运行的事件循环，跳过广播
+                pass
+    
+    async def _async_broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
+        """异步广播数据到WebSocket"""
         try:
             message = json.dumps({
-                "type": "analytics_update",
-                "data": analytics_data
+                "type": data_type,
+                "data": data
             })
             await self.websocket_manager.broadcast(message)
             self.websocket_broadcasts += 1
@@ -403,6 +522,12 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# 设置模板和静态文件
+from pathlib import Path
+api_dir = Path(__file__).parent
+templates = Jinja2Templates(directory=str(api_dir / "templates"))
+app.mount("/static", StaticFiles(directory=str(api_dir / "static")), name="static")
+
 # 添加CORS中间件
 app.add_middleware(
     CORSMiddleware,
@@ -515,6 +640,40 @@ async def get_floor_layout():
         raise HTTPException(status_code=500, detail=f"获取楼层布局失败: {str(e)}")
 
 
+@app.get("/api/cameras/{camera_id}/frame")
+async def get_camera_frame(camera_id: str):
+    """获取指定摄像头的最新帧"""
+    try:
+        frame_data = gateway.latest_frames.get(camera_id)
+        if not frame_data:
+            raise HTTPException(status_code=404, detail=f"摄像头 {camera_id} 无帧数据")
+        
+        return {
+            "camera_id": camera_id,
+            "timestamp": frame_data.get("timestamp", time.time()),
+            "frame": frame_data.get("frame", ""),
+            "detections": gateway.latest_detections.get(camera_id, {}).get("detections", [])
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取帧数据失败: {str(e)}")
+
+
+@app.get("/api/cameras/{camera_id}/detections")
+async def get_camera_detections(camera_id: str):
+    """获取指定摄像头的最新检测结果"""
+    try:
+        detection_data = gateway.latest_detections.get(camera_id, {})
+        return {
+            "camera_id": camera_id,
+            "timestamp": detection_data.get("timestamp", time.time()),
+            "detections": detection_data.get("detections", [])
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取检测数据失败: {str(e)}")
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """WebSocket端点"""
@@ -551,9 +710,14 @@ async def websocket_endpoint(websocket: WebSocket):
         gateway.websocket_manager.disconnect(websocket)
 
 
-@app.get("/")
-async def root():
-    """根端点"""
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    """主页面"""
+    return templates.TemplateResponse("index.html", {"request": request})
+
+@app.get("/api")
+async def api_root():
+    """API根端点"""
     return {
         "message": "Mall Flow Tracking API",
         "version": "1.0.0",
@@ -580,9 +744,10 @@ if __name__ == "__main__":
     
     # 运行服务器
     uvicorn.run(
-        app,
-        host="0.0.0.0",
+        "mall_flow.api.main:app",
+        host="127.0.0.1",
         port=8000,
         log_level="info",
-        access_log=True
+        access_log=True,
+        reload=False
     )

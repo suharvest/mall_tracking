@@ -393,14 +393,12 @@ class MultiCameraTracker:
         for camera_id in camera_list:
             self.trackers[camera_id] = ByteTracker(camera_id)
         
-        # 连接ZMQ
-        det_uri = self.zmq_uri.replace("mall.zmq", "detections.zmq")
-        self.zmq_subscriber.connect(det_uri)
+        # 连接ZMQ - 从主ZMQ端口订阅检测结果
+        self.zmq_subscriber.connect(self.zmq_uri)
         self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.")
         
-        # 绑定发布器
-        track_uri = self.zmq_uri.replace("mall.zmq", "tracks.zmq")
-        self.zmq_publisher.bind(track_uri)
+        # 连接发布器到主ZMQ端口
+        self.zmq_publisher.connect(self.zmq_uri)
         
         # 启动处理线程
         self.running = True
@@ -440,6 +438,11 @@ class MultiCameraTracker:
                     detection_data = msgpack.unpackb(data)
                     camera_id = detection_data["camera_id"]
                     
+                    # 调试日志
+                    num_detections = len(detection_data.get("detections", []))
+                    if num_detections > 0:
+                        self.logger.info(f"接收到检测数据: {camera_id}, {num_detections} 个检测")
+                    
                     if camera_id not in self.trackers:
                         continue
                     
@@ -474,7 +477,8 @@ class MultiCameraTracker:
     def _publish_tracks(self, camera_id: str, tracks: List[Track]) -> None:
         """发布跟踪结果"""
         try:
-            confirmed_tracks = [t for t in tracks if t.state == "confirmed"]
+            # 发布所有轨迹，包括tentative的，用于调试和坐标变换
+            valid_tracks = [t for t in tracks if t.state in ["confirmed", "tentative"]]
             
             data = {
                 "camera_id": camera_id,
@@ -490,7 +494,7 @@ class MultiCameraTracker:
                         "age": track.age,
                         "hits": track.hits
                     }
-                    for track in confirmed_tracks
+                    for track in valid_tracks
                 ]
             }
             

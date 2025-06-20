@@ -251,9 +251,8 @@ class PersonDetector:
         self.zmq_subscriber.connect(self.zmq_uri)
         self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frame.")  # 订阅所有帧
         
-        # 绑定发布器（使用不同的端口）
-        pub_uri = self.zmq_uri.replace("mall.zmq", "detections.zmq")
-        self.zmq_publisher.bind(pub_uri)
+        # 连接发布器到主ZMQ端口（不是单独的端口）
+        self.zmq_publisher.connect(self.zmq_uri)
         
         # 启动处理线程
         self.running = True
@@ -343,6 +342,9 @@ class PersonDetector:
                         height=frame_data["height"]
                     )
                     
+                    # 调试：记录检测结果
+                    self.logger.info(f"摄像头 {frame_data['camera_id']} 检测到 {len(detections)} 个目标")
+                    
                     # 发布检测结果
                     self._publish_detections(detection_result)
                     
@@ -379,6 +381,10 @@ class PersonDetector:
             # 发送
             topic = f"detections.{detection_result.camera_id}".encode()
             self.zmq_publisher.send_multipart([topic, packed_data], zmq.NOBLOCK)
+            
+            # 调试日志
+            if len(detection_result.detections) > 0:
+                self.logger.info(f"发布检测结果: {detection_result.camera_id}, {len(detection_result.detections)} 个检测")
             
         except zmq.Again:
             self.logger.warning("检测结果发送队列满")

@@ -1,36 +1,49 @@
-# 商场摄像头配置
+# CITIC-MTMC 数据集摄像头配置 - 直接使用原始路径
 cameras:
-  north_gate:
-    url: "rtsp://admin:password@10.0.0.11:554/stream1"
-    homography: "configs/homography/north_gate_h.json"
+  HallWide:
+    url: "../citic-mtmc-dataset/capture1/HallWide.mp4"
+    homography: "configs/homography/HallWide_h.json"
     fps: 10
     roi: [[0, 0], [1280, 720]]
-    position: [30.0, 5.0]  # 楼层平面坐标 (x, y) 米
-    rotation: 0.0  # 摄像头角度
+    position: [29.93, 12.63]  # CITIC floor coordinates from NodeHallWide.json
+    rotation: 0.0
+    loop: true
     
-  east_aisle:
-    url: "rtsp://admin:password@10.0.0.12:554/stream1"
-    homography: "configs/homography/east_aisle_h.json"
-    fps: 10
-    roi: [[0, 0], [1280, 720]]
-    position: [45.0, 20.0]
-    rotation: 90.0
+  HallSeg:
+    url: "../citic-mtmc-dataset/capture1/HallSeg.mp4"
+    homography: "configs/homography/HallSeg_h.json"
+    fps: 25
+    roi: [[0, 0], [720, 576]]
+    position: [29.03, 7.26]  # CITIC floor coordinates from NodeHallSeg.json
+    rotation: 0.0
+    loop: true
     
-  west_aisle:
-    url: "rtsp://admin:password@10.0.0.13:554/stream1"
-    homography: "configs/homography/west_aisle_h.json"
-    fps: 10
-    roi: [[0, 0], [1280, 720]]
-    position: [15.0, 20.0]
-    rotation: -90.0
+  PC:
+    url: "../citic-mtmc-dataset/capture1/PC.mp4"
+    homography: "configs/homography/PC_h.json"
+    fps: 12
+    roi: [[0, 0], [1920, 1080]]
+    position: [15.0, 20.0]  # Estimated position for PC camera
+    rotation: 0.0
+    loop: true
     
-  south_exit:
-    url: "rtsp://admin:password@10.0.0.14:554/stream1"
-    homography: "configs/homography/south_exit_h.json"
+  PF:
+    url: "../citic-mtmc-dataset/capture1/PF.mp4"
+    homography: "configs/homography/PF_h.json"
+    fps: 12
+    roi: [[0, 0], [1920, 1080]]
+    position: [45.0, 20.0]  # Estimated position for PF camera
+    rotation: 0.0
+    loop: true
+    
+  Showroom:
+    url: "../citic-mtmc-dataset/capture1/Showroom.mp4"
+    homography: "configs/homography/Showroom_h.json"
     fps: 10
     roi: [[0, 0], [1280, 720]]
-    position: [30.0, 35.0]
-    rotation: 180.0
+    position: [35.0, 30.0]  # Estimated position for Showroom camera
+    rotation: 0.0
+    loop: true
 
 # 楼层布局
 floor_layout:
