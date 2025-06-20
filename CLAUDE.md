@@ -33,32 +33,28 @@ make check
 
 ### Running the System
 
-**IMPORTANT**: Due to ZMQ communication fixes, you must start the ZMQ proxy first before running any other components.
+**ZMQ架构**: 使用简化的直连模式，数据采集模块BIND端点，其他模块CONNECT
 
 ```bash
-# STEP 1: Start ZMQ proxy (REQUIRED FIRST)
-uv run python scripts/start_zmq_proxy.py
+# 推荐启动方法 (按正确顺序启动所有模块)
+python run_all.py                               # 完整系统启动
+python watchdog.py                              # 带健康监控的系统启动
 
-# STEP 2: Test the fixed ZMQ communication
-uv run python scripts/test_zmq_communication.py
+# 系统测试
+uv run python scripts/test_core_pipeline.py    # 核心管道测试 (推荐首次运行)
+uv run python scripts/test_full_pipeline.py    # 完整系统测试  
+uv run python scripts/benchmark.py             # 性能基准测试
 
-# STEP 3: Alternative startup methods
-python run_all.py                               # Complete system startup (AFTER proxy)
-python watchdog.py                              # System with health monitoring (AFTER proxy)
+# 手动模块启动 (调试用，必须按顺序)
+# 1. 首先启动数据采集 (BIND ZMQ端点)
+uv run python -m mall_flow.ingest.cam_ingest   # 数据采集
 
-# Individual testing (for debugging, AFTER starting proxy)
-uv run python scripts/test_core_pipeline.py    # Core system test
-uv run python scripts/test_full_pipeline.py    # Full system test  
-uv run python scripts/benchmark.py             # Performance benchmarking
-
-# Manual module startup (AFTER starting proxy)
-# Only use for debugging specific modules:
-uv run python -m mall_flow.ingest.cam_ingest   # Data ingestion
-uv run python -m mall_flow.detect.yolo         # Object detection  
-uv run python -m mall_flow.track.bytetrack     # Multi-object tracking
-uv run python -m mall_flow.reid.service        # Re-identification
-uv run python -m mall_flow.analytics.core      # Analytics engine
-uv run python -m mall_flow.api.main            # API gateway
+# 2. 然后启动其他模块 (CONNECT到端点)
+uv run python -m mall_flow.detect.yolo         # 目标检测  
+uv run python -m mall_flow.track.bytetrack     # 多目标跟踪
+uv run python -m mall_flow.reid.service        # 重识别
+uv run python -m mall_flow.analytics.core      # 分析引擎
+uv run python -m mall_flow.api.main            # API网关
 ```
 
 ### System Monitoring
@@ -86,29 +82,51 @@ This is a real-time multi-camera people tracking system with the following pipel
 
 ### Key Architecture Points
 
-- **Message Queue**: ZMQ proxy architecture for inter-module communication:
-  - **Frontend**: `ipc:///tmp/mall_frontend.zmq` (publishers connect)
-  - **Backend**: `ipc:///tmp/mall_backend.zmq` (subscribers connect)  
-  - **Legacy**: `ipc:///tmp/mall.zmq` (kept for compatibility)
-  - **Serialization**: msgpack for efficient data transfer
+- **Message Queue**: **SIMPLIFIED ZMQ Architecture** (直接通信，避免代理复杂性):
+  - **Primary**: `ipc:///tmp/mall.zmq` - 所有模块使用统一端点
+  - **Serialization**: msgpack with binary-safe encoding (`use_bin_type=True`)
+  - **Pattern**: 发布者BIND，订阅者CONNECT到同一端点
 - **Database**: DuckDB for trajectory and analytics data storage  
 - **Configuration**: YAML for cameras (`configs/cams.yaml`) and ENV for system settings (`configs/system.env`)
 - **Logging**: Centralized logging system with daily rotation in `logs/` directory
 - **Device Support**: CPU, CUDA, and Apple Silicon (MPS) for PyTorch inference
 
-### ZMQ Communication Fix
+### 🔧 ZMQ通讯架构 (最新修正版本)
 
-**CRITICAL**: The system now uses a ZMQ proxy architecture to resolve communication conflicts:
+**架构原则**: 使用简化的单一端点架构，避免代理转发的复杂性和延迟
 
-- **Problem**: Multiple modules trying to bind to the same ZMQ address caused "Address already in use" errors
-- **Solution**: Central ZMQ proxy (`mall_flow/comm/zmq_proxy.py`) acts as message broker
-- **Benefits**: 
-  - Eliminates binding conflicts
-  - Improved message reliability  
-  - Better error isolation
-  - Enhanced monitoring capabilities
+#### 核心设计
+```
+所有模块 ←→ ipc:///tmp/mall.zmq (统一ZMQ端点)
+```
 
-**See `docs/zmq_architecture_fix.md` for detailed technical documentation.**
+#### 模块连接模式
+1. **数据采集模块** (`cam_ingest.py`):
+   - 模式: PUB socket BIND 到 `ipc:///tmp/mall.zmq`
+   - 发布: `frames.<camera_id>` 主题
+
+2. **检测模块** (`yolo.py`):
+   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall.zmq`，订阅 `frames.*`
+   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall.zmq`，发布 `detections.*`
+
+3. **跟踪模块** (`bytetrack.py`):
+   - 订阅: SUB socket CONNECT，订阅 `detections.*`
+   - 发布: PUB socket CONNECT，发布 `tracks.*`
+
+4. **API网关** (`api/main.py`):
+   - 订阅: SUB socket CONNECT，订阅所有主题 (`frames.*`, `detections.*`, `tracks.*`)
+
+#### 关键修复点
+- **BIND vs CONNECT**: 只有一个模块(数据采集)使用BIND，其他都CONNECT
+- **msgpack编码**: 使用 `msgpack.packb(data, use_bin_type=True)` 处理二进制数据
+- **错误处理**: 在解包时使用 `raw=False, strict_map_key=False` 参数
+
+#### 启动顺序
+1. 数据采集模块 (BIND端点)
+2. 其他模块 (CONNECT到端点)
+3. API网关 (订阅所有数据流)
+
+**注意**: 不再使用ZMQ代理(`zmq_proxy.py`)，直接使用简化架构避免消息转发问题。
 
 ## 调试工具和诊断
 

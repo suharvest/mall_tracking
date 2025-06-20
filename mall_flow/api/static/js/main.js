@@ -597,18 +597,24 @@ class MallFlowApp {
                     const canvasX2 = x2 * scaleX;
                     const canvasY2 = y2 * scaleY;
                     
-                    // 根据区域名称设置样式
-                    if (zoneName.includes('entrance')) {
-                        this.mapCtx.fillStyle = 'rgba(46, 204, 113, 0.3)';
-                        this.mapCtx.strokeStyle = '#2ecc71';
-                    } else if (zoneName.includes('exit')) {
-                        this.mapCtx.fillStyle = 'rgba(231, 76, 60, 0.3)';
-                        this.mapCtx.strokeStyle = '#e74c3c';
-                    } else if (zoneName.includes('retail')) {
-                        this.mapCtx.fillStyle = 'rgba(52, 152, 219, 0.3)';
+                    // 根据CITIC区域名称设置样式
+                    if (zoneName.includes('hall')) {
+                        this.mapCtx.fillStyle = 'rgba(52, 152, 219, 0.3)';  // 蓝色 - 大厅区域
                         this.mapCtx.strokeStyle = '#3498db';
+                    } else if (zoneName.includes('corridor') || zoneName.includes('PF') || zoneName.includes('PC')) {
+                        this.mapCtx.fillStyle = 'rgba(155, 89, 182, 0.3)';  // 紫色 - 走廊通道
+                        this.mapCtx.strokeStyle = '#9b59b6';
+                    } else if (zoneName.includes('showroom')) {
+                        this.mapCtx.fillStyle = 'rgba(230, 126, 34, 0.3)';  // 橙色 - 展示厅
+                        this.mapCtx.strokeStyle = '#e67e22';
+                    } else if (zoneName.includes('escalator')) {
+                        this.mapCtx.fillStyle = 'rgba(241, 196, 15, 0.3)';  // 黄色 - 电梯区
+                        this.mapCtx.strokeStyle = '#f1c40f';
+                    } else if (zoneName.includes('outside')) {
+                        this.mapCtx.fillStyle = 'rgba(46, 204, 113, 0.3)';  // 绿色 - 室外区域
+                        this.mapCtx.strokeStyle = '#2ecc71';
                     } else {
-                        this.mapCtx.fillStyle = 'rgba(149, 165, 166, 0.3)';
+                        this.mapCtx.fillStyle = 'rgba(149, 165, 166, 0.3)';  // 灰色 - 其他区域
                         this.mapCtx.strokeStyle = '#95a5a6';
                     }
                     

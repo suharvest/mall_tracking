@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from contextlib import asynccontextmanager
 
 from ..utils import get_logger, config_manager, Timer, MetricsLogger
+from ..utils.zmq_utils import create_sub_socket
 
 
 # Pydantic模型
@@ -112,12 +113,7 @@ class WebSocketManager:
 class APIGateway:
     """API网关"""
     
-    def __init__(
-        self, 
-        zmq_backend_uri: str = "ipc:///tmp/mall_backend.zmq", 
-        db_path: str = "./data/mall.duckdb"
-    ):
-        self.zmq_backend_uri = zmq_backend_uri
+    def __init__(self, db_path: str = "./data/mall.duckdb"):
         self.db_path = db_path
         self.logger = get_logger("api_gateway")
         self.metrics_logger = MetricsLogger("api_gateway")
@@ -128,9 +124,10 @@ class APIGateway:
         # 数据库连接
         self.db_conn: Optional[duckdb.DuckDBPyConnection] = None
         
-        # ZMQ - 只需要订阅端
+        # ZMQ - 使用辅助函数创建订阅端
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)
+        # 订阅所有主题
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, [""])
         
         # 最新数据缓存
         self.latest_analytics: Optional[Dict[str, Any]] = None
@@ -145,24 +142,15 @@ class APIGateway:
         # 统计
         self.total_messages_received = 0
         self.websocket_broadcasts = 0
-    
-    def start(self) -> None:
-        """启动API网关"""
-        self.logger.info("启动API网关")
         
         # 初始化数据库
         self._setup_database()
         
-        # 连接ZMQ - 订阅后端的所有数据
-        self.zmq_subscriber.connect(self.zmq_backend_uri)
-        # 订阅所有相关topic
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frames.")      # 帧数据
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.") # 检测结果
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")     # 跟踪结果
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"coordinates.") # 坐标变换结果
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"analytics.")  # 分析结果
-        
-        self.logger.info(f"API网关连接到ZMQ后端: {self.zmq_backend_uri}")
+        # ZMQ连接已在初始化时通过辅助函数完成
+        self.logger.info(f"API网关已连接到ZMQ代理后端，订阅所有主题")
+
+        # 短暂等待以确保连接建立
+        time.sleep(1)
         
         # 启动数据接收线程
         self.running = True
@@ -173,6 +161,10 @@ class APIGateway:
         self.data_thread.start()
         
         self.logger.info("API网关已启动")
+    
+    def start(self) -> None:
+        """启动API网关 - 已在__init__中启动，这里只是保持兼容"""
+        pass
     
     def stop(self) -> None:
         """停止API网关"""
@@ -225,11 +217,16 @@ class APIGateway:
                     topic_str = topic.decode()
                     
                     try:
-                        message_data = msgpack.unpackb(data, strict_map_key=False)
+                        # 使用二进制安全解包
+                        message_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
                         self.total_messages_received += 1
                     except (msgpack.exceptions.ExtraData, ValueError) as e:
                         self.logger.warning(f"消息解包失败 {topic_str}: {e}")
                         continue
+                    
+                    # 调试：记录接收到的topic类型
+                    if self.total_messages_received % 100 == 0:
+                        self.logger.info(f"接收到消息: {topic_str}, 数据长度: {len(data)}")
                     
                     # 根据topic类型处理数据
                     if topic_str.startswith("frames."):
@@ -248,6 +245,7 @@ class APIGateway:
                     
                     elif topic_str.startswith("detections."):
                         camera_id = topic_str.split(".", 1)[1]
+                        self.logger.info(f"收到检测数据: {camera_id}, 检测数量: {len(message_data.get('detections', []))}")
                         self.latest_detections[camera_id] = message_data
                         self._broadcast_data("detection_update", {
                             "camera_id": camera_id,
@@ -476,7 +474,6 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理"""
     # 启动
     env_config = config_manager.env_config
-    gateway.zmq_backend_uri = env_config.get("zmq_backend_uri", "ipc:///tmp/mall_backend.zmq")
     gateway.db_path = env_config["duckdb_path"]
     gateway.start()
     

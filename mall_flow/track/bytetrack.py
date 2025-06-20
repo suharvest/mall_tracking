@@ -12,6 +12,7 @@ from collections import defaultdict
 from scipy.optimize import linear_sum_assignment
 
 from ..utils import get_logger, config_manager, Timer, MetricsLogger
+from ..utils.zmq_utils import create_pub_socket, create_sub_socket
 from ..detect.yolo import Detection
 
 
@@ -369,22 +370,18 @@ class ByteTracker:
 class MultiCameraTracker:
     """多摄像头跟踪器协调器"""
     
-    def __init__(
-        self, 
-        zmq_backend_uri: str = "ipc:///tmp/mall_backend.zmq",
-        zmq_frontend_uri: str = "ipc:///tmp/mall_frontend.zmq"
-    ):
-        self.zmq_backend_uri = zmq_backend_uri
-        self.zmq_frontend_uri = zmq_frontend_uri
+    def __init__(self):
         self.logger = get_logger("multi_camera_tracker")
         
         # 每个摄像头的跟踪器
         self.trackers: Dict[str, ByteTracker] = {}
         
-        # ZMQ - 订阅者和发布者分离
+        # ZMQ - 使用辅助函数创建套接字
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)  # 从后端接收检测结果
-        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)   # 发布到前端
+        # 从后端接收检测结果
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["detections."])
+        # 发布跟踪结果到前端
+        self.zmq_publisher = create_pub_socket(self.zmq_context)
         
         self.running = False
         self.processing_thread: Optional[threading.Thread] = None
@@ -398,14 +395,12 @@ class MultiCameraTracker:
         for camera_id in camera_list:
             self.trackers[camera_id] = ByteTracker(camera_id)
         
-        # 连接ZMQ - 从后端订阅检测结果
-        self.zmq_subscriber.connect(self.zmq_backend_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.")
-        self.logger.info(f"跟踪器订阅端连接到: {self.zmq_backend_uri}")
+        # ZMQ连接已在初始化时通过辅助函数完成
+        self.logger.info(f"跟踪器订阅端已连接到ZMQ代理后端")
+        self.logger.info(f"跟踪器发布端已连接到ZMQ代理前端")
         
-        # 连接ZMQ - 向前端发布跟踪结果
-        self.zmq_publisher.connect(self.zmq_frontend_uri)
-        self.logger.info(f"跟踪器发布端连接到: {self.zmq_frontend_uri}")
+        # 短暂等待以确保连接建立
+        time.sleep(1)
         
         # 启动处理线程
         self.running = True
@@ -523,15 +518,10 @@ async def main() -> None:
     
     # 设置日志
     env_config = config_manager.env_config
-    setup_logging(env_config["log_level"])
+    setup_logging(env_config.get("log_level", "INFO"))
     
-    # 创建跟踪器
-    zmq_backend_uri = env_config.get("zmq_backend_uri", "ipc:///tmp/mall_backend.zmq")
-    zmq_frontend_uri = env_config.get("zmq_frontend_uri", "ipc:///tmp/mall_frontend.zmq")
-    tracker = MultiCameraTracker(
-        zmq_backend_uri=zmq_backend_uri,
-        zmq_frontend_uri=zmq_frontend_uri
-    )
+    # 创建跟踪器 - 无需传入ZMQ URI
+    tracker = MultiCameraTracker()
     
     try:
         tracker.start()

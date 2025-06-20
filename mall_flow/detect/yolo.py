@@ -13,6 +13,7 @@ from ultralytics import YOLO
 from dataclasses import dataclass
 
 from ..utils import get_logger, config_manager, Timer, MetricsLogger
+from ..utils.zmq_utils import create_pub_socket, create_sub_socket
 
 
 @dataclass
@@ -216,13 +217,9 @@ class PersonDetector:
         self,
         device: str = "cpu",
         confidence_threshold: float = 0.5,
-        zmq_backend_uri: str = "ipc:///tmp/mall_backend.zmq",
-        zmq_frontend_uri: str = "ipc:///tmp/mall_frontend.zmq"
     ):
         self.device = device
         self.confidence_threshold = confidence_threshold
-        self.zmq_backend_uri = zmq_backend_uri
-        self.zmq_frontend_uri = zmq_frontend_uri
         
         self.logger = get_logger("person_detector")
         
@@ -234,10 +231,12 @@ class PersonDetector:
             target_classes=[0]  # 只检测人（class_id=0）
         )
         
-        # ZMQ - 订阅者和发布者分离
+        # ZMQ - 使用辅助函数创建套接字
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)  # 从后端接收
-        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)   # 发布到前端
+        # 订阅帧数据 (从代理后端)
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["frames."])
+        # 发布检测结果 (到代理前端)
+        self.zmq_publisher = create_pub_socket(self.zmq_context)
         
         self.running = False
         self.processing_thread: Optional[threading.Thread] = None
@@ -249,14 +248,12 @@ class PersonDetector:
         # 加载模型
         self.detector.load_model()
         
-        # 连接ZMQ - 从后端订阅帧数据
-        self.zmq_subscriber.connect(self.zmq_backend_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frames.")  # 订阅所有帧
-        self.logger.info(f"检测器订阅端连接到: {self.zmq_backend_uri}")
+        # ZMQ连接已在初始化时通过辅助函数完成
+        self.logger.info(f"检测器订阅端已连接到ZMQ代理后端")
+        self.logger.info(f"检测器发布端已连接到ZMQ代理前端")
         
-        # 连接ZMQ - 向前端发布检测结果
-        self.zmq_publisher.connect(self.zmq_frontend_uri)
-        self.logger.info(f"检测器发布端连接到: {self.zmq_frontend_uri}")
+        # 短暂等待以确保连接建立
+        time.sleep(1)
         
         # 启动处理线程
         self.running = True
@@ -402,15 +399,12 @@ async def main() -> None:
     
     # 设置日志
     env_config = config_manager.env_config
-    setup_logging(env_config["log_level"])
+    setup_logging(env_config.get("log_level", "INFO"))
     
-    # 创建检测器
-    zmq_backend_uri = env_config.get("zmq_backend_uri", "ipc:///tmp/mall_backend.zmq")
-    zmq_frontend_uri = env_config.get("zmq_frontend_uri", "ipc:///tmp/mall_frontend.zmq")
+    # 创建检测器 - 无需传入ZMQ URI
     detector = PersonDetector(
         device=env_config["torch_device"],
-        zmq_backend_uri=zmq_backend_uri,
-        zmq_frontend_uri=zmq_frontend_uri
+        confidence_threshold=env_config.get("yolo_confidence_threshold", 0.5)
     )
     
     try:

@@ -23,7 +23,7 @@ cameras:
     homography: "configs/homography/PC_h.json"
     fps: 12
     roi: [[0, 0], [1920, 1080]]
-    position: [15.0, 20.0]  # Estimated position for PC camera
+    position: [2.47, 6.81]  # CITIC floor coordinates from NodePC.json
     rotation: 0.0
     loop: true
     
@@ -32,7 +32,7 @@ cameras:
     homography: "configs/homography/PF_h.json"
     fps: 12
     roi: [[0, 0], [1920, 1080]]
-    position: [45.0, 20.0]  # Estimated position for PF camera
+    position: [1.20, 12.60]  # CITIC floor coordinates from NodePF.json
     rotation: 0.0
     loop: true
     
@@ -41,16 +41,36 @@ cameras:
     homography: "configs/homography/Showroom_h.json"
     fps: 10
     roi: [[0, 0], [1280, 720]]
-    position: [35.0, 30.0]  # Estimated position for Showroom camera
+    position: [4.20, 10.52]  # CITIC floor coordinates from NodeShowroom.json
     rotation: 0.0
     loop: true
 
-# 楼层布局
+# CITIC建筑楼层布局 - 基于room_map.json
 floor_layout:
-  width: 60.0  # 米
-  height: 40.0  # 米
+  width: 30.6  # 米 (CITIC building width)
+  height: 16.2  # 米 (CITIC building height) 
+  image:
+    file: "floor_plan.png"
+    pix_per_m: 25  # pixels per meter from CITIC config
+    pix_offset: [0, 0]
   zones:
-    entrance: [[25, 0], [35, 10]]
-    retail_north: [[0, 10], [60, 20]]
-    retail_south: [[0, 20], [60, 30]]
-    exit: [[25, 30], [35, 40]]
+    # 基于CITIC room_map.json的实际房间布局
+    PF_corridor: [[0.00, 0.00], [1.80, 13.20]]    # PF corridor
+    PC_corridor: [[1.80, 5.40], [21.00, 7.20]]    # PC corridor  
+    showroom: [[1.80, 7.20], [12.37, 13.60]]      # Showroom (SH)
+    hall_main: [[24.00, 5.40], [30.35, 13.60]]    # Main hall (HA)
+    hall_segment: [[1.80, 0.00], [27.33, 5.40]]   # Hall segment (SG)
+    hall_ext: [[27.33, 0.00], [30.35, 5.40]]      # Hall extension (HA2)
+    hall_connect: [[21.00, 5.40], [24.00, 7.20]]  # Hall connector (HA3)
+    escalator: [[21.00, 7.20], [24.00, 13.60]]    # Escalator area (ESC)
+    outside: [[0.00, 13.60], [30.60, 16.20]]      # Outside area (OUT)
+  # 摄像头位置（基于Node*.json文件）
+  cameras:
+    HallWide: [29.93, 12.63]  # Main hall wide view
+    HallSeg: [29.03, 7.26]   # Hall segment view
+    PC: [2.47, 6.81]         # PC corridor
+    PF: [1.20, 12.60]        # PF corridor  
+    Showroom: [4.20, 10.52]  # Showroom area
+  # 出入口（基于room_map.json）
+  entry_points: [[24.00, 12.60]]
+  exit_points: [[24.00, 12.60]]

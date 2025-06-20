@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..utils import get_logger, config_manager, Timer, FPSCounter, MetricsLogger
+from ..utils.zmq_utils import create_pub_socket
 
 
 @dataclass
@@ -211,13 +212,12 @@ class FrameGrabber:
 class CameraIngestor:
     """多摄像头采集器"""
     
-    def __init__(self, zmq_frontend_uri: str = "ipc:///tmp/mall_frontend.zmq"):
-        self.zmq_frontend_uri = zmq_frontend_uri
+    def __init__(self):
         self.logger = get_logger("camera_ingestor")
         
-        # ZMQ发布器 - 连接到代理的前端
+        # ZMQ发布器 - 通过辅助函数创建，连接到代理前端
         self.zmq_context = zmq.Context()
-        self.zmq_socket = self.zmq_context.socket(zmq.PUB)
+        self.zmq_socket = create_pub_socket(self.zmq_context)
         
         # 摄像头管理
         self.grabbers: Dict[str, FrameGrabber] = {}
@@ -256,13 +256,8 @@ class CameraIngestor:
         """启动采集"""
         self.logger.info("启动摄像头采集器")
         
-        # 连接到ZMQ代理前端
-        try:
-            self.zmq_socket.connect(self.zmq_frontend_uri)
-            self.logger.info(f"已连接到ZMQ代理前端: {self.zmq_frontend_uri}")
-        except zmq.ZMQError as e:
-            self.logger.error(f"连接ZMQ代理失败: {e}")
-            raise e
+        # BIND操作已由zmq_utils处理，此处无需操作
+        self.logger.info(f"发布器已连接到ZMQ代理前端")
         
         # 设置摄像头
         self.setup_cameras()
@@ -372,7 +367,7 @@ class CameraIngestor:
     def _send_frame(self, frame_data: FrameData) -> None:
         """发送帧数据到ZMQ"""
         try:
-            # 序列化数据
+            # 序列化数据 - 使用二进制安全格式
             data = {
                 "camera_id": frame_data.camera_id,
                 "timestamp": frame_data.timestamp,
@@ -383,7 +378,8 @@ class CameraIngestor:
                 "fps": frame_data.fps
             }
             
-            packed_data = msgpack.packb(data)
+            # 使用严格模式避免msgpack错误
+            packed_data = msgpack.packb(data, use_bin_type=True)
             
             # 发送 (topic + data) - 使用统一的topic格式
             topic = f"frames.{frame_data.camera_id}".encode()
@@ -418,11 +414,10 @@ async def main() -> None:
     
     # 设置日志
     env_config = config_manager.env_config
-    setup_logging(env_config["log_level"])
+    setup_logging(env_config.get("log_level", "INFO"))
     
-    # 创建采集器
-    zmq_frontend_uri = env_config.get("zmq_frontend_uri", "ipc:///tmp/mall_frontend.zmq")
-    ingestor = CameraIngestor(zmq_frontend_uri)
+    # 创建采集器 - 无需传入ZMQ URI
+    ingestor = CameraIngestor()
     
     try:
         ingestor.start()

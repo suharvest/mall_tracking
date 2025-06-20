@@ -73,6 +73,7 @@ def test_zmq_pipeline():
         topic, data = subscriber.recv_multipart()
         message = msgpack.unpackb(data)
         
+        
         print(f"✅ Received message on topic: {topic.decode()}")
         print(f"   Camera: {message.get('camera_id')}")
         print(f"   Detections: {len(message.get('detections', []))}")

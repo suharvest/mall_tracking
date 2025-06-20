@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Debug ZMQ messages to see what's being published"""
+"""调试ZMQ消息传递的工具"""
 
 import zmq
 import msgpack
@@ -8,84 +8,83 @@ import signal
 import sys
 
 def signal_handler(sig, frame):
-    print('\n👋 Received interrupt signal, shutting down...')
+    print('\n收到停止信号，正在退出...')
     sys.exit(0)
 
-signal.signal(signal.SIGINT, signal_handler)
-
-def debug_zmq_messages():
-    """Listen to ZMQ messages and print what we receive"""
+def monitor_zmq():
+    """监听ZMQ消息"""
     context = zmq.Context()
     socket = context.socket(zmq.SUB)
     
-    # Connect to the main ZMQ endpoint
+    # 连接到ZMQ
     zmq_uri = "ipc:///tmp/mall.zmq"
     socket.connect(zmq_uri)
     
-    # Subscribe to all messages
-    socket.setsockopt(zmq.SUBSCRIBE, b"")  # Subscribe to everything
+    # 订阅所有消息
+    socket.setsockopt(zmq.SUBSCRIBE, b"")
     
-    print(f"🔌 Connected to {zmq_uri}")
-    print("📡 Listening for all messages...")
-    print("Press Ctrl+C to stop\n")
+    print(f"正在监听ZMQ消息: {zmq_uri}")
+    print("订阅所有话题...")
+    print("-" * 60)
     
-    message_count = 0
-    topics_seen = set()
+    message_counts = {}
+    last_stats_time = time.time()
     
-    while True:
-        try:
-            # Check for messages with timeout
-            if socket.poll(timeout=1000):  # 1 second timeout
-                parts = socket.recv_multipart(zmq.NOBLOCK)
-                if len(parts) >= 2:
-                    topic = parts[0].decode()
-                    data = msgpack.unpackb(parts[1])
-                    
-                    topics_seen.add(topic)
-                    message_count += 1
-                    
-                    print(f"📨 Message #{message_count}: {topic}")
-                    
-                    # Show data summary based on topic type
-                    if topic.startswith("frame."):
-                        camera_id = topic.split(".", 1)[1]
-                        print(f"  📹 Frame from {camera_id}")
-                        print(f"      Size: {len(data.get('jpeg_data', b''))} bytes")
-                        print(f"      Resolution: {data.get('width')}x{data.get('height')}")
-                        print(f"      FPS: {data.get('fps', 0):.1f}")
+    try:
+        while True:
+            if socket.poll(timeout=1000):  # 1秒超时
+                try:
+                    parts = socket.recv_multipart(zmq.NOBLOCK)
+                    if len(parts) >= 2:
+                        topic = parts[0].decode()
+                        data = parts[1]
                         
-                    elif topic.startswith("detections."):
-                        camera_id = topic.split(".", 1)[1]
-                        detections = data.get('detections', [])
-                        print(f"  🎯 Detections from {camera_id}: {len(detections)} objects")
+                        # 统计消息数量
+                        message_counts[topic] = message_counts.get(topic, 0) + 1
                         
-                    elif topic.startswith("tracks."):
-                        camera_id = topic.split(".", 1)[1]
-                        tracks = data.get('tracks', [])
-                        print(f"  🏃 Tracks from {camera_id}: {len(tracks)} tracks")
+                        # 尝试解包数据
+                        try:
+                            message_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
+                            data_summary = str(type(message_data))
+                            if isinstance(message_data, dict):
+                                keys = list(message_data.keys())[:5]  # 只显示前5个key
+                                data_summary = f"dict with keys: {keys}"
+                        except Exception as e:
+                            data_summary = f"msgpack unpack failed: {e}"
                         
-                    elif topic.startswith("coordinates."):
-                        camera_id = topic.split(".", 1)[1]
-                        positions = data.get('positions', [])
-                        print(f"  🗺️ Coordinates from {camera_id}: {len(positions)} positions")
+                        print(f"[{time.strftime('%H:%M:%S')}] {topic} - {len(data)} bytes - {data_summary}")
                         
-                    else:
-                        print(f"  📄 Other data: {type(data)}")
-                    
-                    # Print summary every 20 messages
-                    if message_count % 20 == 0:
-                        print(f"\n📊 Summary after {message_count} messages:")
-                        print(f"Topics seen: {sorted(topics_seen)}")
-                        print()
+                        # 如果是检测消息，显示详细信息
+                        if topic.startswith("detections.") and isinstance(message_data, dict):
+                            detections = message_data.get("detections", [])
+                            print(f"  └─ 检测到 {len(detections)} 个目标")
+                            for det in detections[:3]:  # 只显示前3个
+                                bbox = det.get("bbox", [])
+                                conf = det.get("confidence", 0)
+                                print(f"     - bbox: {bbox}, conf: {conf:.3f}")
                         
-            else:
-                print(".", end="", flush=True)  # Show we're waiting
+                except zmq.Again:
+                    continue
+                except Exception as e:
+                    print(f"处理消息异常: {e}")
+            
+            # 定期显示统计
+            current_time = time.time()
+            if current_time - last_stats_time > 10:  # 每10秒显示一次统计
+                print(f"\n📊 消息统计 (最近10秒):")
+                for topic, count in sorted(message_counts.items()):
+                    print(f"  {topic}: {count} 条消息")
+                print("-" * 60)
+                message_counts.clear()
+                last_stats_time = current_time
                 
-        except zmq.Again:
-            continue
-        except Exception as e:
-            print(f"❌ Error receiving message: {e}")
-            continue
+    except KeyboardInterrupt:
+        print("\n收到中断信号")
+    finally:
+        socket.close()
+        context.term()
+        print("ZMQ监听已停止")
 
 if __name__ == "__main__":
-    debug_zmq_messages()
+    signal.signal(signal.SIGINT, signal_handler)
+    monitor_zmq()
