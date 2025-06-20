@@ -6,8 +6,9 @@ import time
 import signal
 import sys
 import subprocess
+import os
 from pathlib import Path
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 
 # 添加项目路径
 sys.path.insert(0, str(Path(__file__).parent))
@@ -15,14 +16,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 from mall_flow.utils import setup_logging, get_logger
 
 # 定义所有需要启动的模块
-# 格式: (名称, 模块路径)
+# 格式: (名称, 模块路径, 额外的环境变量)
 # **注意**: zmq_proxy 必须是第一个!
-ALL_MODULES: List[Tuple[str, str]] = [
-    ("zmq_proxy", "mall_flow.comm.zmq_proxy"),
-    ("ingest", "mall_flow.ingest.cam_ingest"),
-    ("detect", "mall_flow.detect.yolo"),
-    ("track", "mall_flow.track.bytetrack"),
-    # ("reid", "mall_flow.reid.service"),       # 根据需要启用
+ALL_MODULES: List[Tuple[str, str, Optional[Dict[str, str]]]] = [
+    ("zmq_proxy", "mall_flow.comm.zmq_proxy", None),
+    ("ingest", "mall_flow.ingest.cam_ingest", None),
+    ("detect", "mall_flow.detect.yolo", None),
+    ("reid", "mall_flow.reid.service", {"KMP_DUPLICATE_LIB_OK": "TRUE"}),
+    ("project", "mall_flow.calib.project", None), # 暂时禁用，以排查bounding box显示问题
     # ("analytics", "mall_flow.analytics.core"), # 根据需要启用
 ]
 
@@ -36,17 +37,24 @@ class AllInOneManager:
         self.processes: Dict[str, subprocess.Popen] = {}
         self.running = True
 
-    def start_module(self, name: str, module_path: str) -> subprocess.Popen:
+    def start_module(self, name: str, module_path: str, extra_env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
         """启动一个模块并返回其进程对象"""
         self.logger.info(f"🚀 启动模块: {name}")
         try:
             cmd = [sys.executable, "-m", module_path]
+            
+            # 为子进程设置环境变量
+            env = os.environ.copy()
+            if extra_env:
+                env.update(extra_env)
+
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                bufsize=1
+                bufsize=1,
+                env=env
             )
             self.logger.info(f"✅ 模块 {name} 已启动 (PID: {process.pid})")
             
@@ -131,7 +139,7 @@ class AllInOneManager:
             self.logger.info("=" * 60)
 
             # 1. 首先启动ZMQ代理，并等待它稳定
-            proxy_name, proxy_module = ALL_MODULES[0]
+            proxy_name, proxy_module, _ = ALL_MODULES[0]
             if proxy_name != "zmq_proxy":
                 self.logger.error("错误：模块列表的第一个必须是 'zmq_proxy'！")
                 sys.exit(1)
@@ -141,8 +149,11 @@ class AllInOneManager:
 
             # 2. 并行启动所有其他数据处理模块
             module_threads = []
-            for name, module_path in ALL_MODULES[1:]:
-                thread = threading.Thread(target=lambda n=name, m=module_path: self.processes.update({n: self.start_module(n, m)}), daemon=True)
+            for name, module_path, extra_env in ALL_MODULES[1:]:
+                thread = threading.Thread(
+                    target=lambda n=name, m=module_path, e=extra_env: self.processes.update({n: self.start_module(n, m, e)}),
+                    daemon=True
+                )
                 module_threads.append(thread)
                 thread.start()
                 time.sleep(1) # 错开启动，避免瞬间资源竞争

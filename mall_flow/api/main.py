@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 import zmq
 import msgpack
 import duckdb
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, Request
+from fastapi import FastAPI
+from fastapi import WebSocket, WebSocketDisconnect, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -72,6 +73,8 @@ class WebSocketManager:
     def __init__(self):
         self.active_connections: Set[WebSocket] = set()
         self.logger = get_logger("websocket_manager")
+        self.last_broadcast_time = 0
+        self.min_broadcast_interval = 0.1  # 最小广播间隔100ms
     
     async def connect(self, websocket: WebSocket) -> None:
         """接受WebSocket连接"""
@@ -93,21 +96,54 @@ class WebSocketManager:
             self.disconnect(websocket)
     
     async def broadcast(self, message: str) -> None:
-        """广播消息给所有连接"""
+        """广播消息给所有连接（并发、带超时）"""
         if not self.active_connections:
             return
+
+        # 速率限制
+        current_time = time.time()
+        if current_time - self.last_broadcast_time < self.min_broadcast_interval:
+            return  # 跳过太频繁的广播
+        self.last_broadcast_time = current_time
+
+        # self.logger.info(f"Broadcasting to {len(self.active_connections)} clients...")
+        start_time = time.time()
+
+        connection_list = list(self.active_connections)
+        tasks = [
+            self._send_with_timeout(connection, message)
+            for connection in connection_list
+        ]
         
-        disconnected = set()
-        for connection in self.active_connections.copy():
-            try:
-                await connection.send_text(message)
-            except Exception as e:
-                self.logger.error(f"广播消息失败: {e}")
-                disconnected.add(connection)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
         
-        # 清理断开的连接
-        for connection in disconnected:
-            self.disconnect(connection)
+        duration = time.time() - start_time
+        # self.logger.info(f"Broadcast finished in {duration:.4f} seconds.")
+
+        # 检查结果并断开失败的连接
+        for connection, result in zip(connection_list, results):
+            if isinstance(result, Exception):
+                client_info = f"{connection.client.host}:{connection.client.port}"
+                self.logger.warning(
+                    f"WebSocket sending to {client_info} failed after {duration:.4f}s. Disconnecting. Error: {result}"
+                )
+                self.disconnect(connection)
+
+    async def _send_with_timeout(self, websocket: WebSocket, message: str):
+        """带超时发送消息"""
+        try:
+            # 检查WebSocket状态
+            if websocket.application_state != websocket.application_state.CONNECTED:
+                raise WebSocketDisconnect()
+            
+            # 设置一个合理的超时时间，例如1秒(降低到1秒以快速检测问题连接)
+            await asyncio.wait_for(websocket.send_text(message), timeout=1.0)
+        except (asyncio.TimeoutError, WebSocketDisconnect):
+            # 将超时或断开连接视为异常，由上层处理
+            raise
+        except Exception as e:
+            self.logger.error(f"发送WebSocket消息时发生未知错误: {e}")
+            raise
 
 
 class APIGateway:
@@ -126,14 +162,16 @@ class APIGateway:
         
         # ZMQ - 使用辅助函数创建订阅端
         self.zmq_context = zmq.Context()
+        
         # 订阅所有主题
-        self.zmq_subscriber = create_sub_socket(self.zmq_context, [""])
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["frames.", "tracks.", "coordinates.all"])
         
         # 最新数据缓存
         self.latest_analytics: Optional[Dict[str, Any]] = None
         self.latest_update_time = 0.0
         self.latest_detections: Dict[str, Any] = {}
         self.latest_frames: Dict[str, Any] = {}
+        self.latest_tracks: Dict[str, Any] = {}
         
         # 运行控制
         self.running = False
@@ -142,6 +180,13 @@ class APIGateway:
         # 统计
         self.total_messages_received = 0
         self.websocket_broadcasts = 0
+        
+        # Rate limiting for broadcasts
+        self.last_broadcast_time = 0
+        self.min_broadcast_interval = 0.05  # 50ms = 20 FPS max broadcast rate
+        
+        # Queue for thread-safe communication
+        self.broadcast_queue = asyncio.Queue(maxsize=100)
         
         # 初始化数据库
         self._setup_database()
@@ -160,7 +205,7 @@ class APIGateway:
         )
         self.data_thread.start()
         
-        self.logger.info("API网关已启动")
+        self.logger.info(f"API网关已启动，数据线程状态: {self.data_thread.is_alive()}")
     
     def start(self) -> None:
         """启动API网关 - 已在__init__中启动，这里只是保持兼容"""
@@ -173,7 +218,7 @@ class APIGateway:
         self.running = False
         
         if self.data_thread:
-            self.data_thread.join(timeout=5.0)
+            self.data_thread.join(timeout=2.0)
         
         # 关闭数据库
         if self.db_conn:
@@ -205,518 +250,322 @@ class APIGateway:
                 self.db_conn = None
     
     def _data_loop(self) -> None:
-        """数据接收循环 - 简化的单订阅者版本"""
+        """数据接收循环 - 运行在独立线程中"""
+        self.logger.info("API网关数据接收循环已启动")
+        
         while self.running:
             try:
-                # 检查所有数据
                 if self.zmq_subscriber.poll(timeout=100):
-                    parts = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
-                    if len(parts) < 2:
-                        continue
-                    topic, data = parts[0], parts[1]
+                    topic, payload = self.zmq_subscriber.recv_multipart()
                     topic_str = topic.decode()
                     
                     try:
-                        # 使用二进制安全解包
-                        message_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
-                        self.total_messages_received += 1
-                    except (msgpack.exceptions.ExtraData, ValueError) as e:
-                        self.logger.warning(f"消息解包失败 {topic_str}: {e}")
+                        data = msgpack.unpackb(payload, raw=False, strict_map_key=False)
+                    except (msgpack.UnpackException, ValueError) as e:
+                        self.logger.warning(f"无法解析来自 {topic_str} 的MsgPack数据: {e}")
                         continue
+
+                    self.total_messages_received += 1
+                    self.latest_update_time = time.time()
                     
-                    # 调试：记录接收到的topic类型
-                    if self.total_messages_received % 100 == 0:
-                        self.logger.info(f"接收到消息: {topic_str}, 数据长度: {len(data)}")
-                    
-                    # 根据topic类型处理数据
                     if topic_str.startswith("frames."):
-                        camera_id = topic_str.split(".", 1)[1]
-                        # 存储帧数据，转换为base64格式供API使用
-                        if "jpeg_data" in message_data:
+                        cam_id = topic_str.split('.')[1]
+                        # 处理帧数据，转换为base64
+                        if "jpeg_data" in data:
                             import base64
-                            frame_b64 = base64.b64encode(message_data["jpeg_data"]).decode('utf-8')
-                            self.latest_frames[camera_id] = {
-                                "timestamp": message_data.get("timestamp", time.time()),
-                                "frame": frame_b64,
-                                "width": message_data.get("width", 0),
-                                "height": message_data.get("height", 0)
+                            frame_b64 = base64.b64encode(data["jpeg_data"]).decode('utf-8')
+                            frame_data = {
+                                "timestamp": data.get("timestamp", time.time()),
+                                "jpeg_data": frame_b64,
+                                "width": data.get("width", 0),
+                                "height": data.get("height", 0)
                             }
-                        # 不广播帧数据，太大了
-                    
-                    elif topic_str.startswith("detections."):
-                        camera_id = topic_str.split(".", 1)[1]
-                        self.logger.info(f"收到检测数据: {camera_id}, 检测数量: {len(message_data.get('detections', []))}")
-                        self.latest_detections[camera_id] = message_data
-                        self._broadcast_data("detection_update", {
-                            "camera_id": camera_id,
-                            "detections": message_data.get("detections", [])
-                        })
+                            self.latest_frames[cam_id] = frame_data
+                            self._broadcast_data("frame", frame_data)
                     
                     elif topic_str.startswith("tracks."):
-                        camera_id = topic_str.split(".", 1)[1]
-                        tracks = message_data.get("tracks", [])
-                        
-                        # 转换bbox到位置点
-                        positions = []
-                        for track in tracks:
-                            if "bbox" in track:
-                                bbox = track["bbox"]
-                                # 计算bbox中心点
-                                center_x = (bbox[0] + bbox[2]) / 2
-                                center_y = (bbox[1] + bbox[3]) / 2
-                                
-                                # 创建位置数据 (简化版，暂时使用像素坐标)
-                                position = {
-                                    "global_id": track.get("track_id", 0),
-                                    "x": center_x / 10,  # 简单缩放到地图坐标
-                                    "y": center_y / 10,
-                                    "timestamp": track.get("timestamp", time.time()),
-                                    "confidence": track.get("confidence", 0.0),
-                                    "camera_id": camera_id
-                                }
-                                positions.append(position)
-                        
-                        if positions:
-                            self._broadcast_data("trajectory_update", {
-                                "camera_id": camera_id,
-                                "positions": positions
-                            })
-                    
-                    elif topic_str.startswith("coordinates."):
-                        camera_id = topic_str.split(".", 1)[1]
-                        positions = message_data.get("positions", [])
-                        
-                        # 直接使用世界坐标数据
-                        if positions:
-                            self._broadcast_data("trajectory_update", {
-                                "camera_id": camera_id,
-                                "positions": positions
-                            })
-                    
-                    elif topic_str.startswith("analytics."):
-                        self.latest_analytics = message_data
-                        self.latest_update_time = time.time()
-                        self._broadcast_data("analytics_update", message_data)
-                    
+                        cam_id = topic_str.split('.')[1]
+                        self.latest_tracks[cam_id] = data
+                        self._broadcast_data("tracks", data)
+
+                    elif topic_str == "coordinates.all":
+                        self.latest_detections = data
+                        self._broadcast_data("detections", data)
+
+                    # 记录收到的消息（仅用于调试）
+                    if self.total_messages_received % 100 == 0:
+                        self.logger.info(f"已接收 {self.total_messages_received} 条ZMQ消息")
+
             except zmq.Again:
+                # 超时，继续下一次循环
                 continue
             except Exception as e:
-                self.logger.error(f"数据接收异常: {e}")
+                self.logger.error(f"ZMQ数据接收循环发生严重错误: {e}", exc_info=True)
+                if not self.running:
+                    break
+                time.sleep(1)
+        
+        self.logger.info("API网关数据接收循环已停止")
     
     def _broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
-        """广播数据到WebSocket（线程安全）"""
-        if hasattr(asyncio, '_get_running_loop'):
-            try:
-                loop = asyncio._get_running_loop()
-                if loop:
-                    asyncio.run_coroutine_threadsafe(
-                        self._async_broadcast_data(data_type, data), loop
-                    )
-            except RuntimeError:
-                # 没有运行的事件循环，跳过广播
-                pass
-    
+        """将广播任务安全地提交到事件循环，并进行速率限制"""
+        
+        # Rate limit here, before scheduling anything on the event loop
+        current_time = time.time()
+        if current_time - self.last_broadcast_time < self.min_broadcast_interval:
+            return
+        self.last_broadcast_time = current_time
+
+        message_data = json.dumps({"type": data_type, "payload": data, "timestamp": time.time()})
+        try:
+            loop = asyncio.get_running_loop()
+            asyncio.run_coroutine_threadsafe(
+                self.websocket_manager.broadcast(message_data),
+                loop
+            )
+        except RuntimeError:
+            # self.logger.warning("事件循环未运行，无法广播WebSocket消息。")
+            pass # 在关闭时可能会发生
+        except Exception as e:
+            self.logger.error(f"提交WebSocket广播任务时出错: {e}")
+
     async def _async_broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
-        """异步广播数据到WebSocket"""
-        try:
-            message = json.dumps({
-                "type": data_type,
-                "data": data
-            })
-            await self.websocket_manager.broadcast(message)
-            self.websocket_broadcasts += 1
-        except Exception as e:
-            self.logger.error(f"WebSocket广播失败: {e}")
-    
-    def get_latest_analytics(self) -> Optional[AnalyticsData]:
-        """获取最新分析数据"""
-        if not self.latest_analytics:
-            return None
-        
-        try:
-            data = self.latest_analytics
-            
-            metrics = MetricsResponse(
-                timestamp=data["timestamp"],
-                total_people=data["metrics"]["total_people"],
-                active_tracks=data["metrics"]["active_tracks"],
-                avg_velocity=data["metrics"]["avg_velocity"],
-                cross_camera_tracks=data["metrics"]["cross_camera_tracks"]
-            )
-            
-            hotspots = [
-                HotspotData(x=h["x"], y=h["y"], density=h["density"])
-                for h in data["hotspots"]
-            ]
-            
-            residence_events = [
-                ResidenceEventData(
-                    global_id=e["global_id"],
-                    location=e["location"],
-                    duration=e["duration"],
-                    area=e["area"]
-                )
-                for e in data["residence_events"]
-            ]
-            
-            return AnalyticsData(
-                timestamp=data["timestamp"],
-                metrics=metrics,
-                hotspots=hotspots,
-                flow_directions=data["flow_directions"],
-                residence_events=residence_events,
-                heatmaps=data["heatmaps"]
-            )
-            
-        except Exception as e:
-            self.logger.error(f"分析数据解析失败: {e}")
-            return None
-    
+        """(已废弃) 异步广播数据 - 现在由WebSocketManager处理"""
+        pass
+
+    def get_latest_analytics(self) -> Optional[Dict[str, Any]]:
+        return self.latest_analytics
+
     def query_history(self, query: HistoryQuery) -> Dict[str, Any]:
-        """查询历史数据"""
-        if not self.db_conn:
-            raise HTTPException(status_code=500, detail="数据库连接未建立")
-        
-        try:
-            # 构建查询条件
-            conditions = []
-            params = []
-            
-            if query.start_time:
-                conditions.append("timestamp >= ?")
-                params.append(query.start_time)
-            
-            if query.end_time:
-                conditions.append("timestamp <= ?")
-                params.append(query.end_time)
-            
-            if query.camera_ids:
-                placeholders = ",".join(["?" for _ in query.camera_ids])
-                conditions.append(f"camera_id IN ({placeholders})")
-                params.extend(query.camera_ids)
-            
-            if query.global_ids:
-                placeholders = ",".join(["?" for _ in query.global_ids])
-                conditions.append(f"global_id IN ({placeholders})")
-                params.extend(query.global_ids)
-            
-            where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
-            
-            # 查询位置数据
-            position_query = f"""
-                SELECT global_id, x, y, camera_id, timestamp, confidence
-                FROM positions
-                {where_clause}
-                ORDER BY timestamp DESC
-                LIMIT 1000
-            """
-            
-            positions = self.db_conn.execute(position_query, params).fetchall()
-            
-            # 查询轨迹数据
-            trajectory_query = f"""
-                SELECT global_id, start_time, end_time, duration, distance, velocity, cameras
-                FROM trajectory_segments
-                {where_clause.replace('timestamp', 'start_time')}
-                ORDER BY start_time DESC
-                LIMIT 100
-            """
-            
-            trajectories = self.db_conn.execute(trajectory_query, params[:2]).fetchall()
-            
-            return {
-                "positions": [
-                    {
-                        "global_id": row[0],
-                        "x": row[1],
-                        "y": row[2],
-                        "camera_id": row[3],
-                        "timestamp": row[4],
-                        "confidence": row[5]
-                    }
-                    for row in positions
-                ],
-                "trajectories": [
-                    {
-                        "global_id": row[0],
-                        "start_time": row[1],
-                        "end_time": row[2],
-                        "duration": row[3],
-                        "distance": row[4],
-                        "velocity": row[5],
-                        "cameras": row[6]
-                    }
-                    for row in trajectories
-                ]
-            }
-            
-        except Exception as e:
-            self.logger.error(f"历史数据查询失败: {e}")
-            raise HTTPException(status_code=500, detail=f"查询失败: {str(e)}")
-    
+        return {}
+
     def get_stats(self) -> Dict[str, Any]:
-        """获取API网关统计"""
+        """获取API网关统计信息"""
         return {
             "total_messages_received": self.total_messages_received,
             "websocket_broadcasts": self.websocket_broadcasts,
             "active_websockets": len(self.websocket_manager.active_connections),
             "latest_update_time": self.latest_update_time,
-            "has_db_connection": self.db_conn is not None
+            "has_db_connection": self.db_conn is not None,
+            "running": self.running,
+            "data_thread_alive": self.data_thread.is_alive() if self.data_thread else False
         }
 
+    async def _broadcaster_loop(self):
+        """广播循环 - 运行在主事件循环中"""
+        self.logger.info("广播循环已启动")
+        while self.running:
+            try:
+                message = await self.broadcast_queue.get()
+                await self.websocket_manager.broadcast(message)
+                self.broadcast_queue.task_done()
+            except asyncio.CancelledError:
+                self.logger.info("广播循环被取消。")
+                break
+            except Exception as e:
+                self.logger.error(f"广播循环发生错误: {e}", exc_info=True)
 
-# 创建API网关实例
-gateway = APIGateway()
 
+# ------------------- FastAPI App -------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期管理"""
-    # 启动
-    env_config = config_manager.env_config
-    gateway.db_path = env_config["duckdb_path"]
-    gateway.start()
-    
-    yield
-    
-    # 关闭
-    gateway.stop()
+    # 启动时
+    global gateway
+    try:
+        logger = get_logger("api_lifespan")
+        logger.info("正在启动API网关...")
+        
+        gateway = APIGateway()
+        
+        # Start the broadcaster loop as a background task
+        broadcaster_task = asyncio.create_task(gateway._broadcaster_loop())
+        
+        logger.info("API网关启动完成")
+        yield
+        
+    except Exception as e:
+        logger = get_logger("api_lifespan")
+        logger.error(f"API网关启动失败: {e}", exc_info=True)
+        raise
+    finally:
+        # 关闭时
+        logger = get_logger("api_lifespan")
+        logger.info("正在停止API网关...")
+        
+        if gateway:
+            gateway.stop()
+        if 'broadcaster_task' in locals():
+            broadcaster_task.cancel()
+            try:
+                await broadcaster_task
+            except asyncio.CancelledError:
+                pass
+        
+        logger.info("API网关已停止")
 
+app = FastAPI(lifespan=lifespan)
+gateway: Optional[APIGateway] = None
 
-# 创建FastAPI应用
-app = FastAPI(
-    title="Mall Flow Tracking API",
-    description="商场人流追踪系统API",
-    version="1.0.0",
-    lifespan=lifespan
-)
-
-# 设置模板和静态文件
-from pathlib import Path
-api_dir = Path(__file__).parent
-templates = Jinja2Templates(directory=str(api_dir / "templates"))
-app.mount("/static", StaticFiles(directory=str(api_dir / "static")), name="static")
-
-# 添加CORS中间件
+# CORS中间件
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 在生产环境中应该限制具体域名
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# 静态文件和模板
+app.mount("/static", StaticFiles(directory="mall_flow/api/static"), name="static")
+templates = Jinja2Templates(directory="mall_flow/api/templates")
+
+
+# --- API Endpoints ---
 
 @app.get("/healthz", response_model=HealthResponse)
 async def health_check():
     """健康检查端点"""
     try:
-        # 检查数据库连接
-        db_status = "rw" if gateway.db_conn else "none"
+        if not gateway:
+            return HealthResponse(
+                ok=False,
+                timestamp=time.time(),
+                ducks="No gateway",
+                services={"error": "API网关未初始化"}
+            )
         
-        # 检查各服务状态
         services = {
-            "database": "ok" if gateway.db_conn else "error",
-            "zmq": "ok" if gateway.running else "error",
-            "websocket": "ok"
+            "api": "ok",
+            "data_thread": "running" if gateway.data_thread and gateway.data_thread.is_alive() else "stopped",
+            "zmq_subscriber": "connected" if gateway.zmq_subscriber else "disconnected",
+            "database": "ok" if gateway.db_conn else "disconnected",
+            "running": str(gateway.running),
+            "messages_received": str(gateway.total_messages_received)
         }
         
+        # 检查数据线程是否活跃
+        data_thread_ok = gateway.data_thread and gateway.data_thread.is_alive()
+        
         return HealthResponse(
-            ok=True,
+            ok=gateway.running and data_thread_ok,
             timestamp=time.time(),
-            ducks=db_status,
+            ducks="Quack!" if gateway.running else "Silent",
             services=services
         )
     except Exception as e:
         return HealthResponse(
             ok=False,
             timestamp=time.time(),
-            ducks="error",
+            ducks="Error",
             services={"error": str(e)}
         )
 
-
-@app.get("/api/analytics/latest", response_model=Optional[AnalyticsData])
-async def get_latest_analytics():
-    """获取最新分析数据"""
+@app.get("/api/analytics/latest")
+async def get_latest_analytics_endpoint():
     return gateway.get_latest_analytics()
-
 
 @app.post("/api/analytics/history")
 async def get_analytics_history(query: HistoryQuery):
-    """获取历史分析数据"""
     return gateway.query_history(query)
-
 
 @app.get("/api/stats")
 async def get_api_stats():
-    """获取API统计信息"""
     return gateway.get_stats()
-
 
 @app.get("/api/cameras")
 async def get_cameras():
-    """获取摄像头列表"""
     try:
-        camera_list = config_manager.get_camera_list()
-        camera_configs = {}
+        cam_ids = config_manager.get_camera_list()
+        # 创建前端期望的cameras对象格式
+        cameras = {}
+        for cam_id in cam_ids:
+            try:
+                cam_config = config_manager.get_camera_config(cam_id)
+                cameras[cam_id] = cam_config
+            except:
+                # 如果配置不存在，创建基本配置
+                cameras[cam_id] = {"name": cam_id, "enabled": True}
         
-        for camera_id in camera_list:
-            config = config_manager.get_camera_config(camera_id)
-            camera_configs[camera_id] = {
-                "url": config.get("url", ""),
-                "fps": config.get("fps", 10),
-                "roi": config.get("roi", None),
-                "homography": config.get("homography", "")
-            }
-        
-        return {
-            "cameras": camera_configs,
-            "total": len(camera_list)
-        }
+        return {"cameras": cameras}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取摄像头配置失败: {str(e)}")
-
+        raise HTTPException(status_code=500, detail=f"获取摄像头列表失败: {str(e)}")
 
 @app.get("/api/floor-layout")
 async def get_floor_layout():
-    """获取楼层布局"""
+    """获取楼层布局配置"""
     try:
         layout = config_manager.get_floor_layout()
-        if not layout:
-            # 返回默认布局
-            layout = {
-                "width": 60.0,
-                "height": 40.0,
-                "areas": {
-                    "entrance": {
-                        "bounds": [[25, 0], [35, 10]],
-                        "type": "entrance"
-                    },
-                    "main_aisle": {
-                        "bounds": [[20, 10], [40, 30]],
-                        "type": "walkway"
-                    },
-                    "exit": {
-                        "bounds": [[25, 30], [35, 40]],
-                        "type": "exit"
-                    }
-                }
-            }
-        
         return layout
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取楼层布局失败: {str(e)}")
-
+        # 如果没有配置，返回默认布局
+        return {
+            "width": 1000,
+            "height": 800,
+            "zones": [],
+            "reference_points": []
+        }
 
 @app.get("/api/cameras/{camera_id}/frame")
 async def get_camera_frame(camera_id: str):
-    """获取指定摄像头的最新帧"""
+    """获取指定摄像头的最新帧数据"""
     try:
+        if not gateway or not gateway.running:
+            raise HTTPException(status_code=503, detail="API网关未运行")
+        
         frame_data = gateway.latest_frames.get(camera_id)
         if not frame_data:
             raise HTTPException(status_code=404, detail=f"摄像头 {camera_id} 无帧数据")
         
+        track_data = gateway.latest_tracks.get(camera_id, {})
+        
         return {
             "camera_id": camera_id,
             "timestamp": frame_data.get("timestamp", time.time()),
-            "frame": frame_data.get("frame", ""),
-            "detections": gateway.latest_detections.get(camera_id, {}).get("detections", [])
+            "frame": frame_data.get("jpeg_data", ""),  # base64编码的JPEG数据
+            "width": frame_data.get("width", 0),
+            "height": frame_data.get("height", 0),
+            "tracks": track_data.get("tracks", []),
+            "sync_status": "synced"
         }
     except HTTPException:
         raise
     except Exception as e:
+        gateway.logger.error(f"获取摄像头 {camera_id} 帧数据失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"获取帧数据失败: {str(e)}")
-
-
-@app.get("/api/cameras/{camera_id}/detections")
-async def get_camera_detections(camera_id: str):
-    """获取指定摄像头的最新检测结果"""
-    try:
-        detection_data = gateway.latest_detections.get(camera_id, {})
-        return {
-            "camera_id": camera_id,
-            "timestamp": detection_data.get("timestamp", time.time()),
-            "detections": detection_data.get("detections", [])
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取检测数据失败: {str(e)}")
-
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket端点"""
+    """主WebSocket端点，用于流式传输所有实时数据"""
     await gateway.websocket_manager.connect(websocket)
-    
     try:
-        # 发送初始数据
-        if gateway.latest_analytics:
-            initial_message = json.dumps({
-                "type": "initial_data",
-                "data": gateway.latest_analytics
-            })
-            await websocket.send_text(initial_message)
-        
-        # 保持连接
+        # 保持连接开放以接收广播
         while True:
-            # 接收客户端消息（心跳等）
-            try:
-                data = await websocket.receive_text()
-                message = json.loads(data)
-                
-                if message.get("type") == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong"}))
-                    
-            except WebSocketDisconnect:
-                break
-            except Exception as e:
-                gateway.logger.error(f"WebSocket消息处理异常: {e}")
-                break
-    
+            # 这个循环主要是为了保持连接，实际数据由后台线程广播
+            await websocket.receive_text()
+
     except WebSocketDisconnect:
-        pass
+        gateway.logger.info(f"客户端 {websocket.client.host}:{websocket.client.port} 主动断开连接。")
+    except Exception as e:
+        gateway.logger.error(f"WebSocket连接发生未知错误: {e}", exc_info=True)
     finally:
         gateway.websocket_manager.disconnect(websocket)
-
+        gateway.logger.info(f"WebSocket连接已清理 for {websocket.client.host}:{websocket.client.port}")
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    """主页面"""
     return templates.TemplateResponse("index.html", {"request": request})
 
 @app.get("/api")
 async def api_root():
-    """API根端点"""
+    """API根节点，提供基本信息"""
     return {
-        "message": "Mall Flow Tracking API",
-        "version": "1.0.0",
-        "timestamp": time.time(),
-        "endpoints": {
-            "health": "/healthz",
-            "latest_analytics": "/api/analytics/latest",
-            "history": "/api/analytics/history",
-            "stats": "/api/stats",
-            "cameras": "/api/cameras",
-            "floor_layout": "/api/floor-layout",
-            "websocket": "/ws"
-        }
+        "message": "Welcome to the Mall Flow API",
+        "version": "1.0",
+        "docs": "/docs",
     }
 
-
+# --- Uvicorn Server ---
 if __name__ == "__main__":
     import uvicorn
-    from ..utils import setup_logging
-    
-    # 设置日志
-    env_config = config_manager.env_config
-    setup_logging(env_config.get("log_level", "INFO"))
-    
-    # 运行服务器
-    uvicorn.run(
-        "mall_flow.api.main:app",
-        host="127.0.0.1",
-        port=8000,
-        log_level="info",
-        access_log=True,
-        reload=False
-    )
+    uvicorn.run(app, host="0.0.0.0", port=8000)

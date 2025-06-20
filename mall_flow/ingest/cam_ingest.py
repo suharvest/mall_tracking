@@ -76,6 +76,14 @@ class FrameGrabber:
             # 设置FPS
             self.cap.set(cv2.CAP_PROP_FPS, self.target_fps)
             
+            # 对于视频文件，跳转到中间部分增加检测到人的概率
+            if not self.rtsp_url.startswith("rtsp://"):
+                total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                if total_frames > 100:  # 只对有足够帧数的视频跳转
+                    middle_frame = total_frames // 3  # 跳转到1/3处
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame)
+                    self.logger.info(f"视频文件初始跳转到第{middle_frame}帧 (总帧数:{total_frames})")
+            
             # 测试连接
             ret, frame = self.cap.read()
             if not ret or frame is None:
@@ -128,6 +136,14 @@ class FrameGrabber:
                     self.cap = cv2.VideoCapture(self.rtsp_url)
                     self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     self.cap.set(cv2.CAP_PROP_FPS, self.target_fps)
+                    
+                    # 跳转到视频中间部分，增加检测到人的概率
+                    total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    if total_frames > 100:  # 只对有足够帧数的视频跳转
+                        middle_frame = total_frames // 3  # 跳转到1/3处
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame)
+                        self.logger.info(f"视频重新播放，跳转到第{middle_frame}帧 (总帧数:{total_frames})")
+                    
                     ret, frame = self.cap.read()
                     
                     if ret and frame is not None:
@@ -146,8 +162,8 @@ class FrameGrabber:
                 x2, y2 = self.roi[1]
                 frame = frame[y1:y2, x1:x2]
             
-            # 编码为JPEG
-            encode_param = [cv2.IMWRITE_JPEG_QUALITY, 85]
+            # 编码为JPEG，使用更高的质量以保留细节
+            encode_param = [cv2.IMWRITE_JPEG_QUALITY, 80]
             ret, jpeg_buffer = cv2.imencode('.jpg', frame, encode_param)
             
             if not ret:
@@ -245,7 +261,7 @@ class CameraIngestor:
             grabber = FrameGrabber(
                 camera_id=camera_id,
                 rtsp_url=config["url"],
-                target_fps=config.get("fps", 10),
+                target_fps=5,
                 roi=roi,
                 loop=config.get("loop", False)
             )

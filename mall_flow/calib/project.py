@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..utils import get_logger, config_manager, Timer, MetricsLogger
+from ..utils.zmq_utils import create_pub_socket, create_sub_socket
 
 
 @dataclass
@@ -225,8 +226,7 @@ class HomographyProjector:
 class CoordinateTransformer:
     """多摄像头坐标变换器"""
     
-    def __init__(self, zmq_uri: str = "ipc:///tmp/mall.zmq"):
-        self.zmq_uri = zmq_uri
+    def __init__(self):
         self.logger = get_logger("coordinate_transformer")
         self.metrics_logger = MetricsLogger("coordinate_transformer")
         
@@ -235,8 +235,9 @@ class CoordinateTransformer:
         
         # ZMQ
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)
-        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)
+        # 订阅ReID服务的全局轨迹结果
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["reid."])
+        self.zmq_publisher = create_pub_socket(self.zmq_context)
         
         # 运行控制
         self.running = False
@@ -253,14 +254,10 @@ class CoordinateTransformer:
         # 初始化投影器
         self._setup_projectors()
         
-        # 连接ZMQ - 直接订阅跟踪数据
-        self.zmq_subscriber.connect(self.zmq_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")
-        
-        # 绑定发布器
-        coord_uri = self.zmq_uri.replace("mall.zmq", "coordinates.zmq")
-        self.zmq_publisher.bind(coord_uri)
-        
+        # ZMQ连接已在初始化时通过辅助函数完成
+        self.logger.info(f"坐标变换器已连接到ZMQ代理")
+        time.sleep(1) # 等待连接建立
+
         # 启动处理线程
         self.running = True
         self.processing_thread = threading.Thread(
@@ -315,23 +312,24 @@ class CoordinateTransformer:
                     topic, data = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
                     
                     topic_str = topic.decode()
-                    if not topic_str.startswith("tracks."):
+                    if not topic_str.startswith("reid."):
                         continue
                         
                     camera_id = topic_str.split(".", 1)[1]
                     
-                    track_data = msgpack.unpackb(data)
+                    reid_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
                     
                     if camera_id not in self.projectors:
                         continue
                     
-                    # 转换坐标 - 使用tracking的轨迹数据
-                    tracks = track_data.get("tracks", [])
-                    if tracks:
-                        world_positions = self._transform_tracks(camera_id, tracks)
+                    # 转换坐标 - 使用reid的全局轨迹数据
+                    global_tracks = reid_data.get("global_tracks", [])
+                    if global_tracks:
+                        world_positions = self._transform_tracks(camera_id, global_tracks)
                         
                         # 发布世界坐标
-                        self._publish_world_positions(camera_id, world_positions)
+                        if world_positions:
+                            self._publish_world_positions(world_positions)
                     
             except zmq.Again:
                 continue
@@ -342,19 +340,22 @@ class CoordinateTransformer:
     def _transform_tracks(
         self, 
         camera_id: str, 
-        tracks: List[Dict[str, Any]]
+        global_tracks: List[Dict[str, Any]]
     ) -> List[WorldPosition]:
         """变换轨迹坐标"""
         projector = self.projectors[camera_id]
         world_positions = []
         
-        for track_dict in tracks:
+        for track_dict in global_tracks:
             try:
                 bbox = tuple(track_dict["bbox"])
-                track_id = track_dict.get("track_id", 0)  # 使用本地轨迹ID
+                global_id = track_dict.get("global_id")
                 confidence = track_dict["confidence"]
                 timestamp = track_dict["timestamp"]
                 
+                if global_id is None:
+                    continue
+
                 # 投影到世界坐标（使用边界框底部中心）
                 world_x, world_y = projector.project_bbox_bottom(bbox)
                 
@@ -368,7 +369,7 @@ class CoordinateTransformer:
                         camera_id=camera_id,
                         timestamp=timestamp,
                         confidence=confidence,
-                        global_id=track_id  # 使用local track_id作为全局ID
+                        global_id=global_id
                     )
                     world_positions.append(world_position)
                     self.valid_projections += 1
@@ -382,13 +383,11 @@ class CoordinateTransformer:
     
     def _publish_world_positions(
         self, 
-        camera_id: str, 
         world_positions: List[WorldPosition]
     ) -> None:
         """发布世界坐标位置"""
         try:
             data = {
-                "camera_id": camera_id,
                 "timestamp": time.time(),
                 "positions": [
                     {
@@ -403,9 +402,10 @@ class CoordinateTransformer:
                 ]
             }
             
-            packed_data = msgpack.packb(data)
+            packed_data = msgpack.packb(data, use_bin_type=True)
             
-            topic = f"coordinates.{camera_id}".encode()
+            # 发布到统一的 'coordinates.all' 主题
+            topic = f"coordinates.all".encode()
             self.zmq_publisher.send_multipart([topic, packed_data], zmq.NOBLOCK)
             
         except zmq.Again:
@@ -486,13 +486,13 @@ async def main() -> None:
     
     # 设置日志
     env_config = config_manager.env_config
-    setup_logging(env_config["log_level"])
+    setup_logging(env_config.get("log_level", "INFO"))
     
-    # 创建示例单应矩阵文件
-    create_sample_homography_files()
+    # 创建示例单应矩阵文件 (如果需要)
+    # create_sample_homography_files()
     
     # 创建坐标变换器
-    transformer = CoordinateTransformer(env_config["zmq_uri"])
+    transformer = CoordinateTransformer()
     
     try:
         transformer.start()

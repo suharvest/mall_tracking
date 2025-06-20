@@ -30,6 +30,7 @@ dependencies = [
     "protobuf>=4.23.0",
     "watchdog>=3.0.0",
     "python-dotenv>=1.0.0",
+    "lap>=0.5.12",
 ]
 
 [project.optional-dependencies]

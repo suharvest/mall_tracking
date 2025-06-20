@@ -8,7 +8,10 @@ import sys
 import subprocess
 import requests
 import psutil
-from typing import Dict, List, Optional
+import os
+import threading
+import argparse
+from typing import Dict, List, Optional, Any
 from pathlib import Path
 
 # 添加项目路径
@@ -20,104 +23,160 @@ from mall_flow.utils import setup_logging, get_logger
 class ModuleWatchdog:
     """模块看门狗"""
     
-    def __init__(self):
+    def __init__(self, log_children: bool = True):
         setup_logging()
         self.logger = get_logger("watchdog")
         self.processes: Dict[str, subprocess.Popen] = {}
         self.running = True
         self.check_interval = 30  # 30秒检查一次
+        self.log_children = log_children
+        if not self.log_children:
+            self.logger.info("子模块的实时日志输出已被禁用。")
         
         # 模块配置
-        self.modules = {
+        self.modules_config: Dict[str, Dict[str, Any]] = {
+            "zmq_proxy": {
+                "module_path": "mall_flow.comm.zmq_proxy",
+                "extra_env": None,
+                "health_check": self._check_zmq_proxy_health,
+                "critical": True,
+                "start_order": 0,
+            },
             "ingest": {
-                "command": ["python", "-m", "mall_flow.ingest.cam_ingest"],
+                "module_path": "mall_flow.ingest.cam_ingest",
+                "extra_env": None,
                 "health_check": self._check_ingest_health,
-                "critical": True
+                "critical": True,
+                "start_order": 1,
             },
             "detect": {
-                "command": ["python", "-m", "mall_flow.detect.yolo"],
+                "module_path": "mall_flow.detect.yolo",
+                "extra_env": None,
                 "health_check": self._check_detect_health,
-                "critical": True
+                "critical": True,
+                "start_order": 1,
             },
-            "track": {
-                "command": ["python", "-m", "mall_flow.track.bytetrack"],
-                "health_check": self._check_track_health,
-                "critical": False
+            "reid": {
+                "module_path": "mall_flow.reid.service",
+                "extra_env": {"KMP_DUPLICATE_LIB_OK": "TRUE"},
+                "health_check": self._check_reid_health,
+                "critical": True,
+                "start_order": 1,
+            },
+            "project": {
+                "module_path": "mall_flow.calib.project",
+                "extra_env": None,
+                "health_check": self._check_project_health,
+                "critical": False,
+                "start_order": 1,
             },
             "api": {
-                "command": ["python", "-m", "mall_flow.api.main"],
+                "command": [
+                    sys.executable, "-m", "uvicorn",
+                    "mall_flow.api.main:app",
+                    "--host", "127.0.0.1",
+                    "--port", "8000"
+                ],
                 "health_check": self._check_api_health,
-                "critical": True
+                "critical": True,
+                "start_order": 2,
             }
         }
     
+    def _check_process_health(self, name: str) -> bool:
+        """基本健康检查：检查进程是否存在"""
+        proc = self.processes.get(name)
+        if not proc or proc.poll() is not None:
+            self.logger.warning(f"模块 {name} 进程不存在或已退出。")
+            return False
+        return True
+
+    def _check_zmq_proxy_health(self) -> bool:
+        """检查ZMQ代理健康状态"""
+        if not self._check_process_health("zmq_proxy"):
+            return False
+        try:
+            # 在macOS等系统上，检查进程是否持有文件句柄可能不可靠。
+            # 因此，我们简化为只检查进程是否存活以及IPC文件是否存在。
+            frontend_socket_path = Path("/tmp/mall_frontend.zmq")
+            backend_socket_path = Path("/tmp/mall_backend.zmq")
+            
+            if not frontend_socket_path.exists() or not backend_socket_path.exists():
+                self.logger.warning(f"ZMQ代理IPC socket文件不存在。 Front: {frontend_socket_path.exists()}, Back: {backend_socket_path.exists()}")
+                return False
+
+            return True
+        except Exception as e:
+            self.logger.error(f"检查ZMQ代理健康时出错: {e}")
+            return False
+
     def _check_ingest_health(self) -> bool:
         """检查数据采集模块健康状态"""
+        if not self._check_process_health("ingest"):
+            return False
         try:
-            # 检查进程是否存在
-            proc = self.processes.get("ingest")
-            if not proc or proc.poll() is not None:
-                return False
-            
-            # 检查CPU使用率 (采集模块应该有一定CPU使用)
-            process = psutil.Process(proc.pid)
-            cpu_percent = process.cpu_percent()
-            
-            # 采集模块CPU使用率应该在1-50%之间
-            if cpu_percent < 0.5 or cpu_percent > 80:
+            process = psutil.Process(self.processes["ingest"].pid)
+            cpu_percent = process.cpu_percent(interval=0.1)
+            # 采集模块CPU使用率应该在0.5-80%之间
+            if not (0.5 < cpu_percent < 80):
                 self.logger.warning(f"采集模块CPU使用率异常: {cpu_percent}%")
-                return False
-                
+                # return False # 暂时不因为CPU波动判断为不健康
             return True
+        except psutil.NoSuchProcess:
+            return False
         except Exception as e:
             self.logger.error(f"检查采集模块健康状态失败: {e}")
             return False
-    
+
     def _check_detect_health(self) -> bool:
         """检查检测模块健康状态"""
+        if not self._check_process_health("detect"):
+            return False
         try:
-            proc = self.processes.get("detect")
-            if not proc or proc.poll() is not None:
-                return False
-            
-            # 检查内存使用率 (YOLO模型会占用一定内存)
-            process = psutil.Process(proc.pid)
+            process = psutil.Process(self.processes["detect"].pid)
             memory_mb = process.memory_info().rss / 1024 / 1024
-            
-            # 检测模块内存应该大于100MB
-            if memory_mb < 100:
+            # YOLOv8n模型大约需要400-600MB
+            if memory_mb < 200:
                 self.logger.warning(f"检测模块内存使用异常: {memory_mb:.1f}MB")
                 return False
-                
             return True
+        except psutil.NoSuchProcess:
+            return False
         except Exception as e:
             self.logger.error(f"检查检测模块健康状态失败: {e}")
             return False
-    
-    def _check_track_health(self) -> bool:
-        """检查跟踪模块健康状态"""
+
+    def _check_reid_health(self) -> bool:
+        """检查ReID模块健康状态"""
+        if not self._check_process_health("reid"):
+            return False
         try:
-            proc = self.processes.get("track")
-            if not proc or proc.poll() is not None:
+            process = psutil.Process(self.processes["reid"].pid)
+            memory_mb = process.memory_info().rss / 1024 / 1024
+            if memory_mb < 200: # ReID模型同样需要一定显存/内存
+                self.logger.warning(f"ReID模块内存使用异常: {memory_mb:.1f}MB")
                 return False
             return True
-        except Exception as e:
-            self.logger.error(f"检查跟踪模块健康状态失败: {e}")
+        except psutil.NoSuchProcess:
             return False
-    
+        except Exception as e:
+            self.logger.error(f"检查ReID模块健康时出错: {e}")
+            return False
+
+    def _check_project_health(self) -> bool:
+        """检查投影模块健康状态"""
+        return self._check_process_health("project")
+
     def _check_api_health(self) -> bool:
         """检查API模块健康状态"""
+        if not self._check_process_health("api"):
+            return False
         try:
-            proc = self.processes.get("api")
-            if not proc or proc.poll() is not None:
-                return False
-            
             # 检查API端点响应
-            response = requests.get("http://localhost:8000/api/status", timeout=5)
+            response = requests.get("http://127.0.0.1:8000/", timeout=5)
             if response.status_code != 200:
                 self.logger.warning(f"API健康检查失败: {response.status_code}")
                 return False
-                
             return True
         except requests.RequestException as e:
             self.logger.warning(f"API健康检查网络错误: {e}")
@@ -125,185 +184,221 @@ class ModuleWatchdog:
         except Exception as e:
             self.logger.error(f"检查API模块健康状态失败: {e}")
             return False
-    
+
+    def _monitor_output(self, name: str, process: subprocess.Popen):
+        """监控并记录模块的输出"""
+        def log_stream(stream, level):
+            for line in iter(stream.readline, ''):
+                if self.running:
+                    level(f"[{name}] {line.strip()}")
+            stream.close()
+
+        stdout_thread = threading.Thread(target=log_stream, args=(process.stdout, self.logger.info), daemon=True)
+        stderr_thread = threading.Thread(target=log_stream, args=(process.stderr, self.logger.warning), daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+        stdout_thread.join()
+        stderr_thread.join()
+
     def start_module(self, name: str) -> bool:
         """启动模块"""
+        if name in self.processes and self.processes[name].poll() is None:
+            self.logger.info(f"模块 {name} 已在运行。")
+            return True
+
         try:
-            module_config = self.modules[name]
+            config = self.modules_config[name]
             
-            # 终止已存在的进程
-            if name in self.processes:
-                self.stop_module(name)
+            if "module_path" in config:
+                cmd = [sys.executable, "-m", config["module_path"]]
+            else:
+                cmd = config["command"]
             
-            self.logger.info(f"🚀 启动模块: {name}")
+            env = os.environ.copy()
+            if config.get("extra_env"):
+                env.update(config["extra_env"])
             
-            # 启动新进程
+            self.logger.info(f"🚀 启动模块: {name} (命令: {' '.join(cmd)})")
             process = subprocess.Popen(
-                module_config["command"],
+                cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env
             )
-            
             self.processes[name] = process
+            if self.log_children:
+                threading.Thread(target=self._monitor_output, args=(name, process), daemon=True).start()
             self.logger.info(f"✅ 模块 {name} 已启动 (PID: {process.pid})")
             
-            # 等待启动
-            time.sleep(3)
+            time.sleep(3)  # 等待模块初始化
             
-            # 检查是否成功启动
             if process.poll() is None:
                 return True
             else:
-                self.logger.error(f"❌ 模块 {name} 启动后立即退出")
+                self.logger.error(f"❌ 模块 {name} 启动后立即退出，返回码: {process.returncode}")
                 return False
                 
         except Exception as e:
             self.logger.error(f"❌ 启动模块 {name} 失败: {e}")
             return False
-    
+
     def stop_module(self, name: str):
         """停止模块"""
-        if name in self.processes:
+        process = self.processes.pop(name, None)
+        if process and process.poll() is None:
+            self.logger.info(f"🛑 正在停止模块: {name} (PID: {process.pid})")
             try:
-                process = self.processes[name]
-                self.logger.info(f"🛑 停止模块: {name}")
-                
                 process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                
-                del self.processes[name]
-                self.logger.info(f"✅ 模块 {name} 已停止")
-                
+                process.wait(timeout=5)
+                self.logger.info(f"✅ 模块 {name} 已停止。")
+            except subprocess.TimeoutExpired:
+                self.logger.warning(f"模块 {name} 未在5秒内响应，强制终止。")
+                process.kill()
+                process.wait()
             except Exception as e:
-                self.logger.error(f"停止模块 {name} 失败: {e}")
-    
-    def check_all_modules(self):
-        """检查所有模块健康状态"""
-        unhealthy_modules = []
-        
-        for name, config in self.modules.items():
-            try:
-                is_healthy = config["health_check"]()
-                
-                if not is_healthy:
-                    unhealthy_modules.append(name)
-                    self.logger.warning(f"⚠️ 模块 {name} 健康检查失败")
-                else:
-                    self.logger.debug(f"✅ 模块 {name} 健康状态良好")
-                    
-            except Exception as e:
-                self.logger.error(f"检查模块 {name} 时出错: {e}")
-                unhealthy_modules.append(name)
-        
-        return unhealthy_modules
-    
+                self.logger.error(f"停止模块 {name} 时出错: {e}")
+
     def restart_module(self, name: str):
         """重启模块"""
-        self.logger.warning(f"🔄 重启模块: {name}")
-        
-        # 停止模块
+        self.logger.warning(f"🔄 正在重启模块: {name}")
         self.stop_module(name)
         time.sleep(2)
         
-        # 重新启动
         success = self.start_module(name)
-        
         if success:
             self.logger.info(f"✅ 模块 {name} 重启成功")
         else:
             self.logger.error(f"❌ 模块 {name} 重启失败")
-            
-            # 如果是关键模块重启失败，发出警告
-            if self.modules[name]["critical"]:
-                self.logger.critical(f"🚨 关键模块 {name} 重启失败，系统可能无法正常工作")
-    
+            if self.modules_config[name]["critical"]:
+                self.logger.critical(f"🚨 关键模块 {name} 重启失败，系统可能无法正常工作！")
+
     async def monitor_loop(self):
         """监控循环"""
-        self.logger.info("🔍 看门狗监控开始")
-        
+        self.logger.info("🔍 看门狗监控已开始...")
         while self.running:
             try:
-                # 检查所有模块
-                unhealthy_modules = self.check_all_modules()
+                unhealthy_modules = []
+                for name, config in self.modules_config.items():
+                    if not config["health_check"]():
+                        self.logger.warning(f"⚠️ 模块 {name} 健康检查失败。")
+                        unhealthy_modules.append(name)
+                    else:
+                        self.logger.debug(f"✅ 模块 {name} 健康状态良好。")
                 
-                # 重启不健康的模块
                 for module_name in unhealthy_modules:
                     self.restart_module(module_name)
                 
-                # 等待下次检查
                 await asyncio.sleep(self.check_interval)
-                
+            except asyncio.CancelledError:
+                self.logger.info("监控循环已取消。")
+                break
             except Exception as e:
-                self.logger.error(f"监控循环出错: {e}")
+                self.logger.error(f"监控循环中发生错误: {e}", exc_info=True)
                 await asyncio.sleep(5)
-    
-    def start_all_modules(self):
-        """启动所有模块"""
-        self.logger.info("🎬 启动所有模块")
+
+    def start_all_modules(self) -> bool:
+        """按顺序和并行组启动所有模块"""
+        self.logger.info("🎬 开始启动所有受监控的模块...")
         
-        # 按依赖顺序启动
-        startup_order = ["ingest", "detect", "track", "api"]
-        
-        for name in startup_order:
-            success = self.start_module(name)
-            if not success and self.modules[name]["critical"]:
-                self.logger.critical(f"🚨 关键模块 {name} 启动失败，退出")
-                return False
+        grouped_startup: Dict[int, List[str]] = {}
+        for name, config in self.modules_config.items():
+            order = config['start_order']
+            if order not in grouped_startup:
+                grouped_startup[order] = []
+            grouped_startup[order].append(name)
+
+        for order in sorted(grouped_startup.keys()):
+            modules_to_start = grouped_startup[order]
+            self.logger.info(f"--- 启动组 {order}: {', '.join(modules_to_start)} ---")
             
-            # 模块间启动延迟
-            time.sleep(3)
+            threads = []
+            results: Dict[str, bool] = {}
+
+            def start_task(module_name):
+                results[module_name] = self.start_module(module_name)
+
+            for module_name in modules_to_start:
+                thread = threading.Thread(target=start_task, args=(module_name,))
+                threads.append(thread)
+                thread.start()
+            
+            for thread in threads:
+                thread.join()
+
+            for name, success in results.items():
+                if not success and self.modules_config[name]['critical']:
+                    self.logger.critical(f"🚨 关键模块 {name} 启动失败，系统无法继续启动。")
+                    return False
+            
+            if order < max(grouped_startup.keys()):
+                 time.sleep(3) # 在启动组之间稍作等待
         
         return True
-    
+
     def stop_all_modules(self):
         """停止所有模块"""
-        self.logger.info("🛑 停止所有模块")
-        
-        for name in list(self.processes.keys()):
+        self.logger.info("🛑 正在停止所有模块...")
+        # 逆序停止
+        for name in reversed(list(self.processes.keys())):
             self.stop_module(name)
-    
+        self.logger.info("✅ 所有模块已停止。")
+
     async def run(self):
         """运行看门狗"""
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self.signal_handler, sig, None)
+        
         try:
-            # 启动所有模块
             if not self.start_all_modules():
+                self.logger.critical("系统启动失败，即将退出。")
                 return
-            
-            self.logger.info("🎉 所有模块启动完成，开始监控")
-            
-            # 开始监控
+
+            self.logger.info("🎉 所有模块启动完成，进入持续监控模式。")
             await self.monitor_loop()
             
-        except KeyboardInterrupt:
-            self.logger.info("🛑 收到停止信号")
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
-            self.logger.error(f"看门狗运行出错: {e}")
+            self.logger.error(f"看门狗主程序发生严重错误: {e}", exc_info=True)
         finally:
             self.running = False
             self.stop_all_modules()
+            self.logger.info("看门狗已关闭。")
 
+    def signal_handler(self, signum, frame):
+        """处理SIGINT和SIGTERM信号"""
+        self.logger.warning(f"收到信号 {signal.Signals(signum).name}，开始优雅关闭...")
+        self.running = False
+        
+        # 停止监控循环
+        for task in asyncio.all_tasks():
+            if task is not asyncio.current_task():
+                task.cancel()
+        
+        # 停止所有子进程
+        self.stop_all_modules()
+        # 允许当前事件循环完成
+        loop = asyncio.get_running_loop()
+        loop.call_soon_threadsafe(loop.stop)
 
-def signal_handler(signum, frame):
-    """信号处理器"""
-    print("\n🛑 收到停止信号，正在关闭看门狗...")
-    sys.exit(0)
-
-
-async def main():
+def main():
     """主函数"""
-    # 注册信号处理器
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
-    
-    # 启动看门狗
-    watchdog = ModuleWatchdog()
-    await watchdog.run()
+    parser = argparse.ArgumentParser(description="系统看门狗 - 监控并维护 Mall Flow 系统模块。")
+    parser.add_argument(
+        "--no-logs",
+        action="store_true",
+        help="禁用子模块的实时日志输出到看门狗控制台。"
+    )
+    args = parser.parse_args()
 
+    watchdog = ModuleWatchdog(log_children=not args.no_logs)
+    try:
+        asyncio.run(watchdog.run())
+    except KeyboardInterrupt:
+        pass # 信号处理器会处理
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

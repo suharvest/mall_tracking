@@ -4,41 +4,56 @@
 
 ## 🎯 项目特性
 
-- **多摄像头融合**: 支持4路720p RTSP/本地视频流同时处理
+- **多摄像头融合**: 支持多路RTSP/本地视频流同时处理
 - **实时人员检测**: 基于YOLOv8n的高效目标检测
-- **智能轨迹追踪**: ByteTrack算法实现稳定的多目标追踪
-- **跨镜头重识别**: 简化ReID网络 + Faiss HNSW实现跨摄像头人员关联
+- **跨镜头重识别 (Re-ID)**: CNN + Faiss HNSW实现跨摄像头人员关联，分配全局ID
+- **智能轨迹追踪**: ByteTrack算法实现稳定的单摄像头多目标追踪
+- **实时可视化**: 在视频流中实时绘制跟踪框，在2D地图上实时绘制平滑的移动轨迹
 - **坐标系统一**: 单应矩阵投影到统一楼层坐标系
-- **实时分析**: 人流热图、驻留分析、轨迹统计
-- **Web API**: FastAPI + WebSocket实时数据接口
-- **高性能架构**: ZMQ消息队列 + DuckDB存储
+- **高性能架构**: 基于ZMQ代理的稳定消息队列 + DuckDB存储
+- **Web API**: FastAPI + 高效的WebSocket实时数据接口
 
 ## 🏗️ 系统架构
 
+系统采用基于ZMQ代理的微服务架构，各个模块解耦，独立运行，通过消息队列通信。
+
 ```mermaid
-flowchart LR
-  subgraph Ingestion
-    A[RTSP Camera ×4] -->|H264 TCP| B(Frame-Grab)
-    B -->|ZMQ| C(Frame-Queue)
-  end
+graph TD
+    subgraph "Producers"
+        Ingest
+        Detect
+        Track
+        ReID
+        Project
+    end
 
-  subgraph Perception
-    C --> D[YOLOv8n Detector]
-    D --> E[ByteTrack Tracker]
-    E -->|ZMQ| F[ReID Service - Simple CNN + Faiss HNSW]
-  end
+    subgraph "ZMQ Proxy"
+        Proxy(ZMQ Proxy)
+    end
 
-  subgraph Analytics
-    F --> G[Homography Projection]
-    G --> H[Trajectory Store - DuckDB]
-    H --> I[Heatmap & Flow Engine]
-  end
+    subgraph "Consumers"
+        Detect_C(Detect)
+        Track_C(Track)
+        ReID_C(ReID)
+        Project_C(Project)
+        API_C(API Gateway)
+    end
 
-  subgraph Presentation
-    I --> J[FastAPI Gateway]
-    J --> K[[Dashboard API]]
-  end
+    Ingest --> Proxy
+    Detect --> Proxy
+    Track --> Proxy
+    ReID --> Proxy
+    Project --> Proxy
+
+    Proxy --> Detect_C
+    Proxy --> Track_C
+    Proxy --> ReID_C
+    Proxy --> Project_C
+    Proxy --> API_C
+
+    API_C --> Dashboard
 ```
+*详细架构请参考 `docs/ZMQ_ARCHITECTURE.md`*
 
 ## 📋 依赖要求
 
@@ -119,54 +134,48 @@ cameras:
 
 ```bash
 MALLFLOW_LOGLEVEL=INFO
-REMOTE_TORCH_DEVICE=cpu  # 或 cuda:0, mps
-ZMQ_URI=ipc:///tmp/mall.zmq
+REMOTE_TORCH_DEVICE=mps      # 'mps' for Apple Silicon, 'cuda:0' for NVIDIA, 'cpu' for CPU
 DUCKDB_PATH=./data/mall.duckdb
-REID_THRESHOLD=0.55
-REID_MAX_DISTANCE=5.0
-REID_TIME_WINDOW=1.0
+
+# 算法阈值 (关键参数)
+YOLO_CONFIDENCE=0.4          # YOLO检测置信度，低于此值被忽略
+TRACK_HIGH_THRESHOLD=0.4     # 高置信度跟踪阈值，应与YOLO_CONFIDENCE保持接近
+TRACK_LOW_THRESHOLD=0.15     # 低置信度跟踪阈值
+REID_THRESHOLD=0.55          # ReID相似度阈值
+
+# ZMQ代理配置 (run_all.py会自动使用，无需修改)
+ZMQ_FRONTEND_URI=ipc:///tmp/mall_frontend.zmq
+ZMQ_BACKEND_URI=ipc:///tmp/mall_backend.zmq
 ```
 
 ### 5. 启动系统
 
-#### 方式一：启动单个模块
+#### 方式一：一体化启动 (唯一推荐方式)
+项目根目录下提供了 `run_all.py` 脚本，它会以正确的顺序启动所有服务（包括ZMQ代理）。
+
 ```bash
-# 启动数据采集
+python run_all.py
+```
+
+#### 方式二：手动启动 (仅用于调试)
+如果你需要手动启动单个模块进行调试，**必须** 保证以下启动顺序：
+
+```bash
+# 1. (必须) 首先启动ZMQ代理
+python -m mall_flow.comm.zmq_proxy
+
+# 2. 然后可以按任意顺序启动其他模块
 python -m mall_flow.ingest.cam_ingest
-
-# 启动目标检测
 python -m mall_flow.detect.yolo
-
-# 启动目标追踪  
 python -m mall_flow.track.bytetrack
-
-# 启动ReID服务
 python -m mall_flow.reid.service
-
-# 启动分析服务
-python -m mall_flow.analytics.core
-
-# 启动API网关
+python -m mall_flow.calib.project
 python -m mall_flow.api.main
 ```
 
-#### 方式二：运行测试脚本
-```bash
-# 核心流程测试（推荐）
-python scripts/test_core_pipeline.py
+### 6. 访问Web界面
 
-# 完整系统测试
-python scripts/test_full_pipeline.py
-```
-
-### 6. 访问API
-
-启动后可以访问：
-- API文档: http://localhost:8000/docs
-- 健康检查: http://localhost:8000/healthz
-- 摄像头状态: http://localhost:8000/api/cameras
-- 实时数据: http://localhost:8000/api/analytics/latest
-- WebSocket: ws://localhost:8000/ws
+系统启动后，在浏览器中打开 `http://localhost:8000` 即可访问可视化前端。
 
 ## 📁 项目结构
 
@@ -195,12 +204,15 @@ mall_tracking/
 │   │   └── core.py              # 热图、轨迹分析
 │   ├── api/                      # API网关
 │   │   ├── __init__.py
-│   │   └── main.py              # FastAPI服务
+│   │   ├── main.py              # FastAPI服务
+│   │   └── static/              # 前端静态文件 (CSS, JS)
+│   ├── comm/                     # 通信模块
+│   │   └── zmq_proxy.py         # ZMQ代理服务
 │   └── utils/                    # 工具模块
 │       ├── __init__.py
 │       ├── config.py            # 配置管理
 │       ├── logger.py            # 日志系统
-│       └── timing.py            # 性能测量
+│       └── zmq_utils.py         # ZMQ连接辅助工具
 ├── configs/                      # 配置文件
 │   ├── cams.yaml               # 摄像头配置
 │   ├── system.env              # 环境变量
@@ -218,6 +230,9 @@ mall_tracking/
 ├── logs/                         # 日志目录
 ├── pyproject.toml               # 项目配置
 ├── README.md                    # 项目说明
+├── RECENT_CHANGES.md            # 最近更新日志
+├── docs/
+│   └── ZMQ_ARCHITECTURE.md      # ZMQ架构文档
 ├── DEVELOPER_GUIDE.md          # 开发指南
 ├── ARCHITECTURE_COMPARISON.md  # 架构对比
 ├── LICENSE                      # 许可证
@@ -522,23 +537,16 @@ const ws = new WebSocket('ws://localhost:8000/ws');
 
 // 接收实时数据
 ws.onmessage = function(event) {
-  const data = JSON.parse(event.data);
+  const message = JSON.parse(event.data);
   
-  if (data.type === 'analytics_update') {
-    // 处理实时分析数据
-    console.log('热图数据:', data.data.heatmaps);
-    console.log('实时指标:', data.data.metrics);
-    console.log('驻留事件:', data.data.residence_events);
-  } else if (data.type === 'initial_data') {
-    // 处理初始数据
-    console.log('初始数据:', data.data);
+  if (message.type === 'world_trajectory_update') {
+    // 处理全局轨迹更新
+    // message.data.positions 是一个数组，包含 [{global_id, x, y, ...}]
+    const positions = message.data.positions;
+    // 前端JS (main.js) 会处理这些数据并绘制平滑动画
+    console.log('收到轨迹更新:', positions);
   }
 };
-
-// 发送心跳
-setInterval(() => {
-  ws.send(JSON.stringify({type: 'ping'}));
-}, 30000);
 ```
 
 ## 🛡️ 隐私与安全
@@ -608,107 +616,48 @@ docker run -d --name mall-flow mall-flow:latest
 
 ### ZMQ消息格式
 
+系统通过ZMQ代理传递多个主题的消息。核心数据处理流程最终产出 `coordinates.all` 主题，供API消费。
+
 ```python
-# 帧数据消息 (topic: "frame.{camera_id}")
+# 最终坐标消息 (topic: "coordinates.all")
 {
-  "camera_id": "north_gate",
-  "timestamp": 1677676800.123,
-  "frame_number": 1234,
-  "jpeg_data": b"...",  # JPEG编码的图像数据
-  "width": 1280,
-  "height": 720,
-  "fps": 9.8
-}
-
-# 检测结果消息 (topic: "detections.{camera_id}")
-{
-  "camera_id": "north_gate", 
-  "timestamp": 1677676800.123,
-  "frame_number": 1234,
-  "detections": [
+  "timestamp": 1677676801.500,
+  "positions": [
     {
-      "bbox": [x1, y1, x2, y2],
-      "confidence": 0.85,
-      "class_id": 0,
-      "class_name": "person"
+      "global_id": 101,          # 全局唯一ID
+      "x": 28.5,                 # 世界坐标X (米)
+      "y": 8.2,                  # 世界坐标Y (米)
+      "camera_id": "north_gate",
+      "timestamp": 1677676800.123,
+      "confidence": 0.85
+    },
+    {
+      "global_id": 102,
+      "x": 50.1,
+      "y": 22.4,
+      "camera_id": "east_aisle",
+      # ...
     }
   ]
 }
 
-# 跟踪结果消息 (topic: "tracks.{camera_id}")
+# 视频帧的轨迹数据 (用于在视频上绘制跟踪框)
+# 通过 /api/cameras/{camera_id}/frame 端点提供
 {
-  "camera_id": "north_gate",
-  "timestamp": 1677676800.123,
-  "tracks": [
-    {
-      "track_id": 1,
-      "bbox": [x1, y1, x2, y2],
-      "confidence": 0.85,
-      "timestamp": 1677676800.123
-    }
-  ]
+    "camera_id": "north_gate",
+    "timestamp": 1677676800.123,
+    "frame": "base64_encoded_jpeg_string",
+    "tracks": [
+        {
+            "track_id": 1, # 本地ID
+            "bbox": [x1, y1, x2, y2],
+            "confidence": 0.9
+        }
+    ]
 }
 ```
 
 ### 数据库模式
 
 DuckDB表结构：
-```sql
--- 位置数据表
-CREATE TABLE positions (
-  global_id INTEGER,
-  x FLOAT,
-  y FLOAT, 
-  camera_id VARCHAR,
-  timestamp TIMESTAMP,
-  confidence FLOAT
-);
-
--- 轨迹段表
-CREATE TABLE trajectory_segments (
-  global_id INTEGER,
-  start_time TIMESTAMP,
-  end_time TIMESTAMP,
-  duration FLOAT,
-  distance FLOAT,
-  velocity FLOAT,
-  cameras VARCHAR[]
-);
 ```
-
-## 🤝 贡献指南
-
-1. Fork 项目
-2. 创建功能分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交更改 (`git commit -m 'Add some AmazingFeature'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 开启 Pull Request
-
-### 代码审查清单
-- [ ] 代码遵循项目规范
-- [ ] 添加了适当的测试
-- [ ] 更新了相关文档
-- [ ] 通过了所有测试
-
-## 📄 许可证
-
-本项目采用 MIT 许可证 - 详见 [LICENSE](LICENSE) 文件
-
-## 📞 支持与反馈
-
-- 问题报告: [GitHub Issues](../../issues)
-- 功能请求: [GitHub Discussions](../../discussions)
-- 技术文档: [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md)
-
----
-
-**注意**: 本系统为Demo版本，主要用于技术验证和原型开发。生产环境部署前请进行充分的测试、优化和安全评估。
-
-## 🏆 致谢
-
-感谢以下开源项目：
-- [YOLOv8](https://github.com/ultralytics/ultralytics) - 目标检测
-- [ByteTrack](https://github.com/ifzhang/ByteTrack) - 多目标跟踪  
-- [Faiss](https://github.com/facebookresearch/faiss) - 相似性搜索
-- [FastAPI](https://github.com/tiangolo/fastapi) - Web框架
-- [DuckDB](https://github.com/duckdb/duckdb) - 数据库

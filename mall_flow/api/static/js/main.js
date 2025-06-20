@@ -4,15 +4,27 @@ class MallFlowApp {
     constructor() {
         this.websocket = null;
         this.cameras = {};
-        this.trajectories = [];
+        
+        // 轨迹和跟踪对象管理
+        this.trajectories = {}; // { global_id: { points: [], color: '...' } }
+        this.personTracks = {}; // { global_id: { x, y, targetX, targetY, lastUpdate: timestamp } }
+        this.latest_frames = {}; // { camera_id: { timestamp, frame, width, height } }
+        
         this.maxTrajectoryLength = 50;
+        this.maxTotalTracks = 100;  // 限制同时跟踪的最大人数
+        this.inactiveTrackTimeout = 30000; // 30秒后清理不活跃轨迹
         this.showHeatmap = false;
         this.charts = {};
+        this.lastStatsUpdate = 0;  // 限制统计更新频率
+        this.statsUpdateInterval = 10000; // 10秒更新一次，降低服务器负载 // 5秒更新一次统计
+        this.frameUpdateInterval = 500; // 500ms更新一次视频帧 (2 FPS) - 降低频率
+        this.lastFrameUpdate = {}; // 记录每个摄像头的最后更新时间
+        this.maxConcurrentRequests = 1; // 限制并发请求数
         
         // Canvas相关
         this.mapCanvas = null;
         this.mapCtx = null;
-        this.videoCanvases = {};
+        this.videoCanvases = {}; // { cameraId: { videoCanvas, videoCtx, overlayCanvas, overlayCtx, tracks: [] } }
         
         // 布局信息
         this.floorLayout = null;
@@ -45,6 +57,14 @@ class MallFlowApp {
         setTimeout(() => {
             this.startVideoLoop();
         }, 2000);
+        
+        // 定期执行内存清理
+        setInterval(() => {
+            this.performMemoryCleanup();
+        }, 60000); // 每分钟清理一次
+        
+        // WebSocket心跳检测
+        this.startWebSocketHeartbeat();
     }
     
     initDOMElements() {
@@ -83,27 +103,49 @@ class MallFlowApp {
         const videoGrid = document.getElementById('video-grid');
         videoGrid.innerHTML = '';
         
+        // 限制同时显示的摄像头数量
+        const maxCameras = 6;
+        let cameraCount = 0;
+        
         Object.entries(this.cameras).forEach(([cameraId, config]) => {
+            if (cameraCount >= maxCameras) {
+                console.warn(`⚠️ 达到最大摄像头数量限制 (${maxCameras}), 跳过 ${cameraId}`);
+                return;
+            }
+            cameraCount++;
             const videoContainer = document.createElement('div');
             videoContainer.className = 'video-stream';
             
-            const canvas = document.createElement('canvas');
-            canvas.width = 640;
-            canvas.height = 480;
-            canvas.id = `camera-${cameraId}`;
+            // 用于显示视频帧的Canvas
+            const videoCanvas = document.createElement('canvas');
+            videoCanvas.width = 640;
+            videoCanvas.height = 480;
+            videoCanvas.id = `video-${cameraId}`;
+
+            // 用于绘制检测框的Overlay Canvas
+            const overlayCanvas = document.createElement('canvas');
+            overlayCanvas.width = 640;
+            overlayCanvas.height = 480;
+            overlayCanvas.id = `overlay-${cameraId}`;
+            overlayCanvas.className = 'overlay-canvas';
             
-            const overlay = document.createElement('div');
-            overlay.className = 'video-overlay';
-            overlay.textContent = cameraId;
+            const titleOverlay = document.createElement('div');
+            titleOverlay.className = 'video-overlay';
+            titleOverlay.textContent = cameraId;
             
-            videoContainer.appendChild(canvas);
-            videoContainer.appendChild(overlay);
+            videoContainer.appendChild(videoCanvas);
+            videoContainer.appendChild(overlayCanvas);
+            videoContainer.appendChild(titleOverlay);
             videoGrid.appendChild(videoContainer);
             
             this.videoCanvases[cameraId] = {
-                canvas: canvas,
-                ctx: canvas.getContext('2d'),
-                detections: []
+                videoCanvas: videoCanvas,
+                videoCtx: videoCanvas.getContext('2d'),
+                overlayCanvas: overlayCanvas,
+                overlayCtx: overlayCanvas.getContext('2d'),
+                tracks: [],
+                sourceWidth: null,
+                sourceHeight: null
             };
         });
     }
@@ -114,57 +156,84 @@ class MallFlowApp {
         
         console.log('🔌 连接WebSocket:', wsUrl);
         
-        this.websocket = new WebSocket(wsUrl);
+        // 如果已有连接，先关闭
+        if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
+            this.websocket.close();
+        }
         
-        // 添加调试信息
-        console.log('📊 当前摄像头配置:', this.cameras);
-        
-        this.websocket.onopen = () => {
-            console.log('✅ WebSocket连接成功');
-            this.updateConnectionStatus(true);
-        };
-        
-        this.websocket.onmessage = (event) => {
-            try {
-                const message = JSON.parse(event.data);
-                console.log('📨 收到WebSocket消息:', message.type, message.data);
-                this.handleWebSocketMessage(message);
-            } catch (error) {
-                console.error('❌ WebSocket消息解析失败:', error);
-            }
-        };
-        
-        this.websocket.onclose = () => {
-            console.log('🔌 WebSocket连接关闭');
-            this.updateConnectionStatus(false);
+        try {
+            this.websocket = new WebSocket(wsUrl);
             
-            // 重连
-            setTimeout(() => {
-                console.log('🔄 尝试重连WebSocket...');
-                this.initWebSocket();
-            }, 5000);
-        };
-        
-        this.websocket.onerror = (error) => {
-            console.error('❌ WebSocket错误:', error);
-            this.updateConnectionStatus(false);
-        };
+            // 添加调试信息
+            console.log('📊 当前摄像头配置:', this.cameras);
+            
+            this.websocket.onopen = () => {
+                console.log('✅ WebSocket连接成功');
+                this.updateConnectionStatus(true);
+                this.websocketReconnectAttempts = 0;
+            };
+            
+            this.websocket.onmessage = (event) => {
+                try {
+                    const message = JSON.parse(event.data);
+                    this.handleWebSocketMessage(message);
+                } catch (error) {
+                    console.error('❌ WebSocket消息解析失败:', error);
+                }
+            };
+            
+            this.websocket.onclose = (event) => {
+                console.log('🔌 WebSocket连接关闭', event.code, event.reason);
+                this.updateConnectionStatus(false);
+                
+                // 防止无限重连
+                if (this.reconnectTimeout) {
+                    clearTimeout(this.reconnectTimeout);
+                }
+                
+                // 指数退避重连策略，但限制最大尝试次数
+                this.websocketReconnectAttempts = (this.websocketReconnectAttempts || 0) + 1;
+                
+                if (this.websocketReconnectAttempts <= 10) {
+                    const delay = Math.min(3000 * Math.pow(1.2, this.websocketReconnectAttempts - 1), 15000);
+                    console.log(`⏱️ ${delay/1000}秒后重连 (第${this.websocketReconnectAttempts}次尝试)`);
+                    
+                    this.reconnectTimeout = setTimeout(() => {
+                        this.initWebSocket();
+                    }, delay);
+                } else {
+                    console.error('❌ WebSocket重连失败，停止尝试');
+                }
+            };
+            
+            this.websocket.onerror = (error) => {
+                console.error('❌ WebSocket错误:', error);
+                this.updateConnectionStatus(false);
+            };
+        } catch (error) {
+            console.error('❌ WebSocket创建失败:', error);
+            setTimeout(() => this.initWebSocket(), 5000);
+        }
     }
     
     handleWebSocketMessage(message) {
         switch (message.type) {
-            case 'initial_data':
             case 'analytics_update':
                 this.updateAnalyticsData(message.data);
                 break;
-            case 'detection_update':
-                this.updateDetections(message.data);
+            case 'world_trajectory_update':
+                this.updateWorldTrajectories(message.data);
                 break;
-            case 'trajectory_update':
-                this.updateTrajectories(message.data);
+            case 'pong':
+                // 收到pong响应，取消超时定时器
+                if (this.pongTimeout) {
+                    clearTimeout(this.pongTimeout);
+                    this.pongTimeout = null;
+                }
+                console.log('🏓 收到WebSocket pong响应');
                 break;
             default:
-                console.log('📨 未知消息类型:', message.type);
+                // console.log('📨 未知消息类型:', message.type);
         }
     }
     
@@ -193,132 +262,140 @@ class MallFlowApp {
         }
     }
     
-    updateDetections(data) {
-        if (!data.camera_id || !this.videoCanvases[data.camera_id]) return;
-        
-        const videoData = this.videoCanvases[data.camera_id];
-        videoData.detections = data.detections || [];
-        
-        // 如果有帧数据，更新视频
-        if (data.frame) {
-            this.updateVideoFrame(data.camera_id, data.frame);
-        }
+    updateWorldTrajectories(data) {
+        if (!data.positions) return;
+
+        const now = Date.now();
+        data.positions.forEach(pos => {
+            const { global_id, x, y } = pos;
+            if (!this.personTracks[global_id]) {
+                // 如果是新出现的轨迹，直接设置位置
+                this.personTracks[global_id] = { x, y, targetX: x, targetY: y, lastUpdate: now, active: true };
+            } else {
+                // 更新目标位置以供平滑动画使用
+                this.personTracks[global_id].targetX = x;
+                this.personTracks[global_id].targetY = y;
+                this.personTracks[global_id].lastUpdate = now;
+                this.personTracks[global_id].active = true;
+            }
+        });
     }
     
     updateVideoFrame(cameraId, frameData) {
         const videoData = this.videoCanvases[cameraId];
-        if (!videoData) {
-            console.error(`❌ 没有找到摄像头 ${cameraId} 的视频画布`);
-            return;
+        if (!videoData) return;
+
+        const img = new Image();
+        img.onload = () => {
+            const { videoCanvas, videoCtx } = videoData;
+            videoCtx.drawImage(img, 0, 0, videoCanvas.width, videoCanvas.height);
+            // 清理图像对象，防止内存泄露
+            img.onload = null;
+            img.onerror = null;
+            // 立即释放图像资源
+            URL.revokeObjectURL(img.src);
+            img.src = '';
+        };
+        img.onerror = () => {
+            // 错误处理，同样清理资源
+            img.onload = null;
+            img.onerror = null;
+            img.src = '';
+        };
+        // 使用Blob代替data URL以减少内存使用
+        const byteCharacters = atob(frameData);
+        const byteNumbers = new Array(byteCharacters.length);
+        for (let i = 0; i < byteCharacters.length; i++) {
+            byteNumbers[i] = byteCharacters.charCodeAt(i);
         }
-        
-        try {
-            // 解码base64图像
-            const img = new Image();
-            
-            img.onload = () => {
-                const { canvas, ctx } = videoData;
-                
-                // 清除画布
-                ctx.clearRect(0, 0, canvas.width, canvas.height);
-                
-                // 绘制图像
-                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                
-                // 绘制检测框
-                this.drawDetections(ctx, videoData.detections, canvas.width, canvas.height);
-            };
-            
-            img.onerror = (error) => {
-                console.error(`❌ 图像加载失败 (${cameraId}):`, error);
-            };
-            
-            img.src = `data:image/jpeg;base64,${frameData}`;
-            
-        } catch (error) {
-            console.error(`❌ 更新视频帧失败 (${cameraId}):`, error);
-        }
+        const byteArray = new Uint8Array(byteNumbers);
+        const blob = new Blob([byteArray], {type: 'image/jpeg'});
+        img.src = URL.createObjectURL(blob);
     }
     
-    drawDetections(ctx, detections, width, height) {
-        ctx.strokeStyle = '#00ff00';
-        ctx.lineWidth = 2;
-        ctx.font = '14px Arial';
-        ctx.fillStyle = '#00ff00';
-        
-        detections.forEach(detection => {
-            if (detection.bbox) {
-                const [x, y, w, h] = detection.bbox;
-                
-                // 绘制检测框
-                ctx.strokeRect(x, y, w - x, h - y);
-                
-                // 绘制标签
-                const label = `${detection.class_name} ${(detection.confidence * 100).toFixed(1)}%`;
-                ctx.fillText(label, x, y - 5);
-                
-                // 绘制跟踪ID
-                if (detection.track_id) {
-                    ctx.fillText(`ID: ${detection.track_id}`, x, y + 20);
+    drawVideoOverlays() {
+        Object.entries(this.videoCanvases).forEach(([cameraId, videoData]) => {
+            const { overlayCanvas, overlayCtx, tracks, sourceWidth, sourceHeight } = videoData;
+            overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+
+            if (!tracks || !sourceWidth || !sourceHeight) return;
+            
+            // 调试信息 - 更详细
+            if (tracks.length > 0) {
+                console.log(`🎯 绘制检测框 [${cameraId}]: ${tracks.length} 个轨迹`);
+                console.log(`   - Canvas: ${overlayCanvas.width}x${overlayCanvas.height}`);
+                console.log(`   - Source: ${sourceWidth}x${sourceHeight}`);
+                console.log(`   - 第一个轨迹bbox: [${tracks[0].bbox?.join(', ') || 'undefined'}]`);
+                console.log(`   - 第一个轨迹类型:`, typeof tracks[0], tracks[0]);
+            }
+
+            overlayCtx.strokeStyle = '#00ff00';
+            overlayCtx.lineWidth = 3; // 加粗线条，更容易看到
+            overlayCtx.font = '16px Arial'; // 加大字体
+            overlayCtx.fillStyle = '#00ff00';
+
+            // 绘制所有有效的轨迹
+            tracks.forEach((track, index) => {
+                // 处理不同的bbox格式，有些可能是 [x, y, w, h] 格式
+                let bbox = track.bbox;
+                if (!bbox && track.xyxy) {
+                    bbox = track.xyxy; // 尝试使用xyxy格式
                 }
-            }
-        });
-    }
-    
-    updateTrajectories(data) {
-        console.log('🗺️ 更新轨迹数据:', data);
-        
-        if (!data.positions) {
-            console.log('❌ 没有位置数据');
-            return;
-        }
-        
-        console.log('📍 位置数据数量:', data.positions.length);
-        
-        // 更新轨迹数据
-        data.positions.forEach(pos => {
-            console.log('📍 添加轨迹点:', pos);
-            this.addTrajectoryPoint(pos);
-        });
-        
-        // 限制轨迹长度
-        if (this.trajectories.length > this.maxTrajectoryLength) {
-            this.trajectories = this.trajectories.slice(-this.maxTrajectoryLength);
-        }
-        
-        console.log('🗺️ 当前轨迹总数:', this.trajectories.length);
-    }
-    
-    addTrajectoryPoint(position) {
-        const existingTrajectory = this.trajectories.find(t => t.global_id === position.global_id);
-        
-        if (existingTrajectory) {
-            existingTrajectory.points.push({
-                x: position.x,
-                y: position.y,
-                timestamp: position.timestamp
+                
+                if (bbox && Array.isArray(bbox) && bbox.length === 4) {
+                    let [x1, y1, x2, y2] = bbox;
+                    
+                    // 检查是否是xywh格式（第三、四个值相对较小）
+                    if (x2 < x1 || y2 < y1) {
+                        // 可能是xywh格式，转换为xyxy
+                        [x1, y1, x2, y2] = [x1, y1, x1 + x2, y1 + y2];
+                    }
+                    
+                    const w = x2 - x1;
+                    const h = y2 - y1;
+                    
+                    // 验证bbox有效性
+                    if (w <= 0 || h <= 0 || x1 < 0 || y1 < 0) {
+                        console.warn(`⚠️ 无效bbox [${cameraId}][${index}]: [${track.bbox.join(', ')}] -> [${x1}, ${y1}, ${x2}, ${y2}]`);
+                        return;
+                    }
+                    
+                    // 使用从API获取的实际帧尺寸进行缩放
+                    const scaleX = overlayCanvas.width / sourceWidth;
+                    const scaleY = overlayCanvas.height / sourceHeight;
+                    
+                    const canvasX = x1 * scaleX;
+                    const canvasY = y1 * scaleY;
+                    const canvasW = w * scaleX;
+                    const canvasH = h * scaleY;
+                    
+                    // 调试：打印缩放后的坐标
+                    if (index === 0) {
+                        console.log(`   - 缩放比例: ${scaleX.toFixed(2)}x, ${scaleY.toFixed(2)}y`);
+                        console.log(`   - 原始bbox: [${x1}, ${y1}, ${x2}, ${y2}]`);
+                        console.log(`   - Canvas坐标: [${canvasX.toFixed(1)}, ${canvasY.toFixed(1)}, ${canvasW.toFixed(1)}, ${canvasH.toFixed(1)}]`);
+                    }
+                    
+                    // 绘制检测框
+                    overlayCtx.strokeRect(canvasX, canvasY, canvasW, canvasH);
+                    
+                    // 绘制标签，带背景
+                    const label = `ID: ${track.global_id || track.track_id} (${(track.confidence || 0).toFixed(2)})`;
+                    const labelY = Math.max(canvasY - 5, 20); // 确保标签不超出画布顶部
+                    
+                    // 绘制文字背景
+                    const textMetrics = overlayCtx.measureText(label);
+                    overlayCtx.fillStyle = 'rgba(0, 255, 0, 0.8)';
+                    overlayCtx.fillRect(canvasX - 2, labelY - 18, textMetrics.width + 4, 20);
+                    
+                    // 绘制文字
+                    overlayCtx.fillStyle = '#000000';
+                    overlayCtx.fillText(label, canvasX, labelY);
+                } else {
+                    console.warn(`⚠️ 缺少或无效bbox [${cameraId}][${index}]:`, track);
+                }
             });
-            
-            // 限制单个轨迹点数
-            if (existingTrajectory.points.length > 100) {
-                existingTrajectory.points = existingTrajectory.points.slice(-100);
-            }
-        } else {
-            this.trajectories.push({
-                global_id: position.global_id,
-                points: [{
-                    x: position.x,
-                    y: position.y,
-                    timestamp: position.timestamp
-                }],
-                color: this.generateTrajectoryColor(position.global_id)
-            });
-        }
-    }
-    
-    generateTrajectoryColor(globalId) {
-        const colors = ['#ff4444', '#44ff44', '#4444ff', '#ffff44', '#ff44ff', '#44ffff'];
-        return colors[globalId % colors.length];
+        });
     }
     
     updateHotspots(hotspots) {
@@ -434,7 +511,8 @@ class MallFlowApp {
     bindEvents() {
         // 清除轨迹按钮
         document.getElementById('clear-trajectories').addEventListener('click', () => {
-            this.trajectories = [];
+            this.trajectories = {};
+            this.personTracks = {};
             console.log('🧹 轨迹已清除');
         });
         
@@ -453,7 +531,8 @@ class MallFlowApp {
     
     startRenderLoop() {
         const render = () => {
-            this.renderTrajectoryMap();
+            this.updateAndRenderMap();
+            this.drawVideoOverlays();
             this.updateSystemStats();
             requestAnimationFrame(render);
         };
@@ -461,97 +540,143 @@ class MallFlowApp {
     }
     
     startVideoLoop() {
-        const updateVideos = async () => {
-            try {
-                if (Object.keys(this.cameras).length === 0) {
-                    console.warn('⚠️ 摄像头配置为空，等待配置加载...');
-                    return;
-                }
-                
-                // 并行获取所有摄像头帧
-                const promises = Object.keys(this.cameras).map(cameraId => 
-                    this.fetchCameraFrame(cameraId).catch(err => 
-                        console.warn(`⚠️ 摄像头 ${cameraId} 获取失败:`, err)
-                    )
-                );
-                
-                await Promise.allSettled(promises);
-                
-            } catch (error) {
-                console.error('📹 视频更新失败:', error);
-            }
-            
-            // 1秒更新一次视频帧，确保实时性
-            setTimeout(updateVideos, 1000);
-        };
+        let activeRequests = 0;
+        const cameraIds = Object.keys(this.cameras);
+        let currentCameraIndex = 0;
         
-        console.log('🎬 启动视频更新循环');
+        const updateVideos = async () => {
+            if (activeRequests < this.maxConcurrentRequests && cameraIds.length > 0) {
+                // 轮流更新摄像头，避免同时请求所有摄像头
+                const cameraId = cameraIds[currentCameraIndex];
+                currentCameraIndex = (currentCameraIndex + 1) % cameraIds.length;
+                
+                activeRequests++;
+                try {
+                    await this.fetchCameraFrame(cameraId);
+                } catch (error) {
+                    // 错误已在fetchCameraFrame中处理
+                } finally {
+                    activeRequests--;
+                }
+            }
+            // 使用更长的间隔来减少服务器负载
+            setTimeout(updateVideos, this.frameUpdateInterval);
+        };
         updateVideos();
     }
     
     async fetchCameraFrame(cameraId) {
+        // 限制每个摄像头的更新频率
+        const now = Date.now();
+        const lastUpdate = this.lastFrameUpdate[cameraId] || 0;
+        if (now - lastUpdate < this.frameUpdateInterval) {
+            return; // 跳过太频繁的更新
+        }
+        this.lastFrameUpdate[cameraId] = now;
+        
         try {
-            // 添加缓存破坏参数确保获取最新帧
-            const timestamp = Date.now();
-            const response = await fetch(`/api/cameras/${cameraId}/frame?t=${timestamp}`, {
-                cache: 'no-cache'
+            // 使用兼容性更好的超时控制
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 3000); // 3秒超时
+            
+            const response = await fetch(`/api/cameras/${cameraId}/frame`, {
+                signal: controller.signal
             });
             
-            if (!response.ok) {
-                console.log(`📹 摄像头 ${cameraId} 暂无数据 (${response.status})`);
-                return;
-            }
-            
+            clearTimeout(timeoutId);
+            if (!response.ok) return;
+
             const data = await response.json();
             
             if (data.frame) {
                 this.updateVideoFrame(cameraId, data.frame);
-            } else {
-                console.warn(`⚠️ 摄像头 ${cameraId} 没有帧数据`);
             }
             
-            if (data.detections) {
-                const videoData = this.videoCanvases[cameraId];
-                if (videoData) {
-                    videoData.detections = data.detections;
+            const videoData = this.videoCanvases[cameraId];
+            if (videoData) {
+                // 添加时间戳验证和调试信息
+                const currentTime = Date.now() / 1000; // 转换为秒
+                const frameTime = data.timestamp || 0;
+                const timeDiff = Math.abs(currentTime - frameTime);
+                
+                // 如果数据太旧（超过10秒），则清空轨迹
+                if (timeDiff > 10) {
+                    console.warn(`⚠️ 摄像头 ${cameraId} 数据过期: ${timeDiff.toFixed(1)}s ago`);
+                    videoData.tracks = [];
+                } else {
+                    // 更新轨迹数据，包含bbox
+                    videoData.tracks = data.tracks ? data.tracks.map(t => ({ ...t, camera_id: cameraId })) : [];
+                    
+                    // 调试信息：如果有检测框，记录数量和同步状态
+                    if (data.tracks && data.tracks.length > 0) {
+                        console.log(`📦 摄像头 ${cameraId}: ${data.tracks.length} 个检测框, 同步状态: ${data.sync_status}, 延迟: ${timeDiff.toFixed(1)}s`);
+                        
+                        // 输出第一个轨迹的详细信息用于调试
+                        const firstTrack = data.tracks[0];
+                        console.log(`   第一个轨迹详情:`, {
+                            track_id: firstTrack.track_id,
+                            global_id: firstTrack.global_id,
+                            bbox: firstTrack.bbox,
+                            confidence: firstTrack.confidence,
+                            timestamp: firstTrack.timestamp
+                        });
+                    }
+                }
+
+                // 存储原始帧尺寸用于缩放
+                if (data.width && data.height) {
+                    videoData.sourceWidth = data.width;
+                    videoData.sourceHeight = data.height;
                 }
             }
-            
         } catch (error) {
-            console.error(`❌ 获取摄像头 ${cameraId} 帧失败:`, error);
+            if (error.name === 'AbortError') {
+                console.warn(`⏰ 摄像头 ${cameraId} 请求超时`);
+            } else {
+                console.error(`❌ 获取摄像头 ${cameraId} 帧失败:`, error.message);
+            }
         }
     }
-    
-    renderTrajectoryMap() {
-        try {
-            if (!this.mapCtx || !this.floorLayout) {
-                return;
+
+    updateAndRenderMap() {
+        if (!this.mapCtx || !this.floorLayout) return;
+
+        const now = Date.now();
+        const { width, height } = this.mapCanvas;
+        const canvasWidth = width / 2;
+        const canvasHeight = height / 2;
+
+        this.mapCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+        this.drawFloorLayout(canvasWidth, canvasHeight);
+
+        // 清理过期的轨迹
+        this.cleanupInactiveTracks(now);
+
+        // 平滑更新并添加历史轨迹点
+        Object.entries(this.personTracks).forEach(([id, track]) => {
+            // 如果轨迹在10秒内没有更新，则标记为不活跃
+            if (now - track.lastUpdate > 10000) {
+                track.active = false;
             }
             
-            const { width, height } = this.mapCanvas;
-            const canvasWidth = width / 2;  // 因为scale(2,2)
-            const canvasHeight = height / 2;
-            
-            // 清除画布
-            this.mapCtx.clearRect(0, 0, canvasWidth, canvasHeight);
-            
-            // 绘制楼层布局
-            if (this.floorLayout) {
-                this.drawFloorLayout(canvasWidth, canvasHeight);
+            if (!track.active) return;
+
+            // 线性插值 (lerp) 实现平滑移动
+            track.x += (track.targetX - track.x) * 0.1;
+            track.y += (track.targetY - track.y) * 0.1;
+
+            if (!this.trajectories[id]) {
+                this.trajectories[id] = { points: [], color: this.generateTrajectoryColor(id) };
             }
-            
-            // 绘制轨迹
-            if (this.trajectories && this.trajectories.length > 0) {
-                this.drawTrajectories(canvasWidth, canvasHeight);
+            const trajectory = this.trajectories[id];
+            trajectory.points.push({ x: track.x, y: track.y });
+
+            if (trajectory.points.length > this.maxTrajectoryLength) {
+                trajectory.points.shift();
             }
-            
-            // 绘制热力图
-            if (this.showHeatmap && this.trajectories) {
-                this.drawHeatmap(canvasWidth, canvasHeight);
-            }
-        } catch (error) {
-            console.error('❌ 渲染轨迹地图失败:', error);
-        }
+        });
+
+        this.drawTrajectories(canvasWidth, canvasHeight);
     }
     
     drawFloorLayout(canvasWidth, canvasHeight) {
@@ -641,83 +766,161 @@ class MallFlowApp {
         const scaleX = canvasWidth / layoutWidth;
         const scaleY = canvasHeight / layoutHeight;
         
-        this.trajectories.forEach(trajectory => {
+        // 绘制历史轨迹线
+        Object.values(this.trajectories).forEach(trajectory => {
             if (trajectory.points.length < 2) return;
-            
             this.mapCtx.strokeStyle = trajectory.color;
-            this.mapCtx.lineWidth = 2;
+            this.mapCtx.lineWidth = 1.5;
+            this.mapCtx.globalAlpha = 0.7;
             this.mapCtx.beginPath();
-            
             trajectory.points.forEach((point, index) => {
                 const canvasX = point.x * scaleX;
                 const canvasY = point.y * scaleY;
-                
-                if (index === 0) {
-                    this.mapCtx.moveTo(canvasX, canvasY);
-                } else {
-                    this.mapCtx.lineTo(canvasX, canvasY);
-                }
+                if (index === 0) this.mapCtx.moveTo(canvasX, canvasY);
+                else this.mapCtx.lineTo(canvasX, canvasY);
             });
-            
             this.mapCtx.stroke();
+            this.mapCtx.globalAlpha = 1.0;
+        });
+
+        // 绘制当前人员位置
+        Object.entries(this.personTracks).forEach(([id, track]) => {
+            if (!track.active) return;
             
-            // 绘制起点和终点
-            const firstPoint = trajectory.points[0];
-            const lastPoint = trajectory.points[trajectory.points.length - 1];
-            
-            // 起点 (绿色)
-            this.mapCtx.fillStyle = '#27ae60';
+            const canvasX = track.x * scaleX;
+            const canvasY = track.y * scaleY;
+            const color = this.trajectories[id]?.color || '#e74c3c';
+
+            // 绘制代表人的圆点
+            this.mapCtx.fillStyle = color;
             this.mapCtx.beginPath();
-            this.mapCtx.arc(firstPoint.x * scaleX, firstPoint.y * scaleY, 4, 0, 2 * Math.PI);
-            this.mapCtx.fill();
-            
-            // 终点 (红色)
-            this.mapCtx.fillStyle = '#e74c3c';
-            this.mapCtx.beginPath();
-            this.mapCtx.arc(lastPoint.x * scaleX, lastPoint.y * scaleY, 4, 0, 2 * Math.PI);
+            this.mapCtx.arc(canvasX, canvasY, 5, 0, 2 * Math.PI);
             this.mapCtx.fill();
             
             // 绘制ID
             this.mapCtx.fillStyle = '#2c3e50';
-            this.mapCtx.font = '10px Arial';
-            this.mapCtx.fillText(`ID:${trajectory.global_id}`, lastPoint.x * scaleX + 6, lastPoint.y * scaleY - 6);
+            this.mapCtx.font = '12px Arial';
+            this.mapCtx.fillText(id, canvasX + 8, canvasY - 8);
         });
     }
     
-    drawHeatmap(canvasWidth, canvasHeight) {
-        // 简单的热力图实现
-        const { width: layoutWidth, height: layoutHeight } = this.floorLayout;
-        const scaleX = canvasWidth / layoutWidth;
-        const scaleY = canvasHeight / layoutHeight;
+    generateTrajectoryColor(globalId) {
+        const colors = ['#ff4444', '#44ff44', '#4444ff', '#ffff44', '#ff44ff', '#44ffff'];
+        return colors[globalId % colors.length];
+    }
+    
+    cleanupInactiveTracks(now) {
+        // 清理不活跃的轨迹
+        const trackIds = Object.keys(this.personTracks);
+        let removedCount = 0;
         
-        // 创建热力图数据
-        const heatmapData = {};
-        
-        this.trajectories.forEach(trajectory => {
-            trajectory.points.forEach(point => {
-                const gridX = Math.floor(point.x / 2);
-                const gridY = Math.floor(point.y / 2);
-                const key = `${gridX},${gridY}`;
-                
-                heatmapData[key] = (heatmapData[key] || 0) + 1;
-            });
+        trackIds.forEach(id => {
+            const track = this.personTracks[id];
+            if (now - track.lastUpdate > this.inactiveTrackTimeout) {
+                delete this.personTracks[id];
+                delete this.trajectories[id];
+                removedCount++;
+            }
         });
         
-        // 绘制热力图
-        Object.entries(heatmapData).forEach(([key, count]) => {
-            const [gridX, gridY] = key.split(',').map(Number);
-            const canvasX = gridX * 2 * scaleX;
-            const canvasY = gridY * 2 * scaleY;
+        if (removedCount > 0) {
+            console.log(`🧹 清理了 ${removedCount} 个不活跃轨迹`);
+        }
+        
+        // 如果轨迹数量超过限制，删除最旧的
+        const activeTrackIds = Object.keys(this.personTracks);
+        if (activeTrackIds.length > this.maxTotalTracks) {
+            // 按最后更新时间排序
+            const sortedIds = activeTrackIds.sort((a, b) => 
+                this.personTracks[a].lastUpdate - this.personTracks[b].lastUpdate
+            );
             
-            const alpha = Math.min(count / 10, 0.8);
-            this.mapCtx.fillStyle = `rgba(255, 0, 0, ${alpha})`;
-            this.mapCtx.fillRect(canvasX, canvasY, 2 * scaleX, 2 * scaleY);
+            // 删除最旧的轨迹
+            const toRemove = sortedIds.slice(0, sortedIds.length - this.maxTotalTracks);
+            toRemove.forEach(id => {
+                delete this.personTracks[id];
+                delete this.trajectories[id];
+            });
+            
+            console.log(`🧹 轨迹数量超限，清理了 ${toRemove.length} 个最旧轨迹`);
+        }
+    }
+    
+    performMemoryCleanup() {
+        console.log('🧹 执行内存清理...');
+        
+        // 清理不活跃的轨迹
+        const now = Date.now();
+        this.cleanupInactiveTracks(now);
+        
+        // 清理过期的视频帧缓存
+        Object.keys(this.latest_frames || {}).forEach(cameraId => {
+            const frameData = this.latest_frames[cameraId];
+            if (frameData && now - frameData.timestamp * 1000 > 30000) {
+                delete this.latest_frames[cameraId];
+            }
         });
+        
+        // 强制垃圾回收提示（浏览器可能会忽略）
+        if (window.gc) {
+            window.gc();
+        }
+        
+        // 记录当前内存使用情况
+        if (performance.memory) {
+            const memInfo = performance.memory;
+            console.log(`📊 内存使用: ${(memInfo.usedJSHeapSize / 1048576).toFixed(2)}MB / ${(memInfo.totalJSHeapSize / 1048576).toFixed(2)}MB`);
+        }
+    }
+    
+    startWebSocketHeartbeat() {
+        // 清理旧的心跳定时器
+        if (this.heartbeatInterval) {
+            clearInterval(this.heartbeatInterval);
+        }
+        
+        // 每20秒发送一次心跳，并加入心跳检测
+        this.heartbeatInterval = setInterval(() => {
+            if (this.websocket && this.websocket.readyState === WebSocket.OPEN) {
+                try {
+                    this.websocket.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }));
+                    console.log('💓 发送WebSocket心跳');
+                    
+                    // 设置心跳超时检测
+                    if (this.pongTimeout) {
+                        clearTimeout(this.pongTimeout);
+                    }
+                    this.pongTimeout = setTimeout(() => {
+                        console.warn('⚠️ WebSocket心跳超时，关闭连接');
+                        this.websocket.close();
+                    }, 10000); // 10秒内没有pong响应就关闭连接
+                    
+                } catch (error) {
+                    console.error('❌ WebSocket心跳发送失败:', error);
+                    this.websocket.close();
+                }
+            }
+        }, 20000); // 20秒
     }
     
     async updateSystemStats() {
+        const now = Date.now();
+        // 限制更新频率
+        if (now - this.lastStatsUpdate < this.statsUpdateInterval) {
+            return;
+        }
+        this.lastStatsUpdate = now;
+        
         try {
-            const response = await fetch('/api/stats');
+            // 使用兼容性更好的超时控制
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 2000); // 2秒超时
+            
+            const response = await fetch('/api/stats', {
+                signal: controller.signal
+            });
+            
+            clearTimeout(timeoutId);
             if (!response.ok) {
                 // 如果API不可用，显示静态信息
                 const statsContainer = document.getElementById('system-stats');
@@ -750,7 +953,7 @@ class MallFlowApp {
                 </div>
                 <div class="stat-item">
                     <span>轨迹数量:</span>
-                    <span class="stat-value">${this.trajectories.length}</span>
+                    <span class="stat-value">${Object.keys(this.trajectories).length}</span>
                 </div>
             `;
         } catch (error) {

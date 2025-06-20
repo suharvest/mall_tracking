@@ -17,7 +17,17 @@ import grpc
 from concurrent import futures
 
 from ..utils import get_logger, config_manager, Timer, MetricsLogger
-from ..track.bytetrack import Track
+from ..utils.zmq_utils import create_pub_socket, create_sub_socket
+
+
+# 移除对 bytetrack 的依赖，定义一个简单的本地 Track 类
+@dataclass
+class Track:
+    """一个简单的轨迹对象，用于在ReID模块内部传递数据"""
+    track_id: int
+    bbox: Tuple[float, float, float, float]
+    score: float
+    timestamp: float
 
 
 @dataclass
@@ -47,8 +57,8 @@ class FeatureExtractor:
         
         # 预处理参数
         self.input_size = (128, 256)  # 标准ReID输入尺寸
-        self.mean = np.array([0.485, 0.456, 0.406])
-        self.std = np.array([0.229, 0.224, 0.225])
+        self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     
     def _build_model(self) -> nn.Module:
         """构建简化的特征提取模型"""
@@ -488,25 +498,26 @@ class GlobalTracker:
 class ReIDService:
     """ReID重识别服务"""
     
-    def __init__(self, zmq_uri: str = "ipc:///tmp/mall.zmq"):
-        self.zmq_uri = zmq_uri
+    def __init__(self):
         self.logger = get_logger("reid_service")
         self.metrics_logger = MetricsLogger("reid_service")
         
         # 核心组件
         env_config = config_manager.env_config
-        self.feature_extractor = FeatureExtractor(env_config["torch_device"])
+        self.feature_extractor = FeatureExtractor(env_config.get("torch_device", "cpu"))
         self.faiss_index = FaissIndex()
         self.global_tracker = GlobalTracker(
-            similarity_threshold=env_config["reid_threshold"],
-            max_distance=env_config["reid_max_distance"],
-            time_window=env_config["reid_time_window"]
+            similarity_threshold=env_config.get("reid_threshold", 0.55),
+            max_distance=env_config.get("reid_max_distance", 5.0),
+            time_window=env_config.get("reid_time_window", 1.0)
         )
         
         # ZMQ
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)
-        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)
+        # 订阅 tracks 和 frames 主题
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["tracks.", "frames."])
+        # 发布 reid 结果
+        self.zmq_publisher = create_pub_socket(self.zmq_context)
         
         # 运行控制
         self.running = False
@@ -521,30 +532,12 @@ class ReIDService:
         """启动ReID服务"""
         self.logger.info("启动ReID服务")
         
-        # 连接ZMQ - 直接连接到主ZMQ端口接收tracks数据
-        self.zmq_subscriber.connect(self.zmq_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")
-        
-        # 同时订阅帧数据用于特征提取
-        frame_uri = self.zmq_uri
-        frame_sub = self.zmq_context.socket(zmq.SUB)
-        frame_sub.connect(frame_uri)
-        frame_sub.setsockopt(zmq.SUBSCRIBE, b"frame.")
-        self.frame_subscriber = frame_sub
-        
-        # 绑定发布器
-        reid_uri = self.zmq_uri.replace("mall.zmq", "reid.zmq")
-        self.zmq_publisher.bind(reid_uri)
-        
+        # ZMQ连接已在初始化时通过辅助函数完成
+        self.logger.info(f"ReID服务已连接到ZMQ代理")
+        time.sleep(1) # 等待连接建立
+
         # 启动处理线程
         self.running = True
-        
-        # 帧缓存线程
-        cache_thread = threading.Thread(
-            target=self._frame_cache_loop,
-            daemon=True
-        )
-        cache_thread.start()
         
         # 轨迹处理线程
         self.processing_thread = threading.Thread(
@@ -577,86 +570,61 @@ class ReIDService:
         # 关闭ZMQ
         self.zmq_subscriber.close()
         self.zmq_publisher.close()
-        if hasattr(self, 'frame_subscriber'):
-            self.frame_subscriber.close()
         self.zmq_context.term()
         
         self.logger.info("ReID服务已停止")
     
-    def _frame_cache_loop(self) -> None:
-        """帧缓存循环"""
-        while self.running:
-            try:
-                if self.frame_subscriber.poll(timeout=1000):
-                    parts = self.frame_subscriber.recv_multipart(zmq.NOBLOCK)
-                    
-                    if len(parts) >= 2:
-                        topic = parts[0]
-                        data = parts[1]
-                        
-                        frame_data = msgpack.unpackb(data)
-                        topic_str = topic.decode()
-                        if not topic_str.startswith("frame."):
-                            continue
-                        camera_id = topic_str.split(".", 1)[1]
-                        
-                        # 缓存最新帧
-                        self.frame_cache[camera_id] = frame_data["jpeg_data"]
-                        self.cache_timestamps[camera_id] = frame_data["timestamp"]
-                    else:
-                        self.logger.warning(f"收到格式错误的帧消息，部分数: {len(parts)}")
-                    
-            except zmq.Again:
-                continue
-            except Exception as e:
-                self.logger.error(f"帧缓存异常: {e}")
-                time.sleep(0.1)
-    
     def _processing_loop(self) -> None:
-        """处理循环"""
+        """统一处理循环，处理帧和轨迹"""
         while self.running:
             try:
-                # 接收轨迹数据
                 if self.zmq_subscriber.poll(timeout=1000):
                     parts = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
-                    if len(parts) < 2:
+                    # 关键修复: ZMQ的SUB套接字在建立连接时会收到只有topic的订阅消息，需要过滤掉
+                    if len(parts) != 2:
                         continue
-                    topic, data = parts[0], parts[1]
-                    
-                    track_data = msgpack.unpackb(data)
+                        
+                    topic, data = parts
                     topic_str = topic.decode()
-                    if not topic_str.startswith("tracks."):
-                        continue
-                    camera_id = topic_str.split(".", 1)[1]
                     
-                    # 处理每个轨迹
-                    global_tracks = []
-                    for track_dict in track_data["tracks"]:
-                        global_id = self._process_track(camera_id, track_dict)
-                        if global_id is not None:
-                            global_tracks.append({
-                                "local_track_id": track_dict["track_id"],
-                                "global_id": global_id,
-                                "bbox": track_dict["bbox"],
-                                "confidence": track_dict["confidence"],
-                                "timestamp": track_dict["timestamp"]
-                            })
-                    
-                    # 发布全局轨迹
-                    self._publish_global_tracks(camera_id, global_tracks)
-                    
+                    message_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
+
+                    if topic_str.startswith("frames."):
+                        # 处理帧数据 -> 缓存
+                        camera_id = topic_str.split(".", 1)[1]
+                        self.frame_cache[camera_id] = message_data["jpeg_data"]
+                        self.cache_timestamps[camera_id] = message_data["timestamp"]
+
+                    elif topic_str.startswith("tracks."):
+                        # 处理轨迹数据 -> 提取特征和关联
+                        camera_id = topic_str.split(".", 1)[1]
+                        global_tracks = []
+                        timestamp = message_data.get("timestamp", time.time())
+                        for track_dict in message_data.get("tracks", []):
+                            global_id = self._process_track(camera_id, track_dict, timestamp)
+                            if global_id is not None:
+                                global_tracks.append({
+                                    "local_track_id": track_dict["track_id"],
+                                    "global_id": global_id,
+                                    "bbox": track_dict["bbox"],
+                                    "confidence": track_dict.get("confidence", 0.0),
+                                    "timestamp": timestamp
+                                })
+                        
+                        if global_tracks:
+                            self._publish_global_tracks(camera_id, global_tracks, timestamp)
+
             except zmq.Again:
                 continue
             except Exception as e:
                 self.logger.error(f"ReID处理异常: {e}")
                 time.sleep(0.1)
     
-    def _process_track(self, camera_id: str, track_dict: Dict[str, Any]) -> Optional[int]:
+    def _process_track(self, camera_id: str, track_dict: Dict[str, Any], timestamp: float) -> Optional[int]:
         """处理单个轨迹"""
         try:
             local_track_id = track_dict["track_id"]
             bbox = tuple(track_dict["bbox"])
-            timestamp = track_dict["timestamp"]
             
             # 获取轨迹中心位置
             x1, y1, x2, y2 = bbox
@@ -685,12 +653,12 @@ class ReIDService:
             self.logger.error(f"轨迹处理失败: {e}")
             return None
     
-    def _publish_global_tracks(self, camera_id: str, global_tracks: List[Dict[str, Any]]) -> None:
+    def _publish_global_tracks(self, camera_id: str, global_tracks: List[Dict[str, Any]], timestamp: float) -> None:
         """发布全局轨迹"""
         try:
             data = {
                 "camera_id": camera_id,
-                "timestamp": time.time(),
+                "timestamp": timestamp,
                 "global_tracks": global_tracks
             }
             
@@ -744,10 +712,10 @@ async def main() -> None:
     
     # 设置日志
     env_config = config_manager.env_config
-    setup_logging(env_config["log_level"])
+    setup_logging(env_config.get("log_level", "INFO"))
     
     # 创建ReID服务
-    service = ReIDService(env_config["zmq_uri"])
+    service = ReIDService()
     
     try:
         service.start()
