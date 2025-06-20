@@ -112,8 +112,12 @@ class WebSocketManager:
 class APIGateway:
     """API网关"""
     
-    def __init__(self, zmq_uri: str = "ipc:///tmp/mall.zmq", db_path: str = "./data/mall.duckdb"):
-        self.zmq_uri = zmq_uri
+    def __init__(
+        self, 
+        zmq_backend_uri: str = "ipc:///tmp/mall_backend.zmq", 
+        db_path: str = "./data/mall.duckdb"
+    ):
+        self.zmq_backend_uri = zmq_backend_uri
         self.db_path = db_path
         self.logger = get_logger("api_gateway")
         self.metrics_logger = MetricsLogger("api_gateway")
@@ -124,7 +128,7 @@ class APIGateway:
         # 数据库连接
         self.db_conn: Optional[duckdb.DuckDBPyConnection] = None
         
-        # ZMQ
+        # ZMQ - 只需要订阅端
         self.zmq_context = zmq.Context()
         self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)
         
@@ -149,29 +153,16 @@ class APIGateway:
         # 初始化数据库
         self._setup_database()
         
-        # 连接ZMQ - 订阅多个话题
-        self.zmq_subscriber.connect(self.zmq_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.")
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frame.")  # 注意：是frame不是frames
+        # 连接ZMQ - 订阅后端的所有数据
+        self.zmq_subscriber.connect(self.zmq_backend_uri)
+        # 订阅所有相关topic
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frames.")      # 帧数据
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.") # 检测结果
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"tracks.")     # 跟踪结果
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"coordinates.") # 坐标变换结果
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"analytics.")  # 分析结果
         
-        # 订阅坐标数据
-        try:
-            coord_uri = self.zmq_uri.replace("mall.zmq", "coordinates.zmq")
-            self.zmq_coord_subscriber = self.zmq_context.socket(zmq.SUB)
-            self.zmq_coord_subscriber.connect(coord_uri)
-            self.zmq_coord_subscriber.setsockopt(zmq.SUBSCRIBE, b"coordinates.")
-        except:
-            self.zmq_coord_subscriber = None
-        
-        # 如果有analytics服务，也订阅
-        try:
-            analytics_uri = self.zmq_uri.replace("mall.zmq", "analytics.zmq")
-            analytics_sub = self.zmq_context.socket(zmq.SUB)
-            analytics_sub.connect(analytics_uri)
-            analytics_sub.setsockopt(zmq.SUBSCRIBE, b"analytics.results")
-        except:
-            pass
+        self.logger.info(f"API网关连接到ZMQ后端: {self.zmq_backend_uri}")
         
         # 启动数据接收线程
         self.running = True
@@ -222,10 +213,10 @@ class APIGateway:
                 self.db_conn = None
     
     def _data_loop(self) -> None:
-        """数据接收循环"""
+        """数据接收循环 - 简化的单订阅者版本"""
         while self.running:
             try:
-                # 检查常规数据
+                # 检查所有数据
                 if self.zmq_subscriber.poll(timeout=100):
                     parts = self.zmq_subscriber.recv_multipart(zmq.NOBLOCK)
                     if len(parts) < 2:
@@ -240,8 +231,22 @@ class APIGateway:
                         self.logger.warning(f"消息解包失败 {topic_str}: {e}")
                         continue
                     
-                    # 根据话题类型处理数据
-                    if topic_str.startswith("detections."):
+                    # 根据topic类型处理数据
+                    if topic_str.startswith("frames."):
+                        camera_id = topic_str.split(".", 1)[1]
+                        # 存储帧数据，转换为base64格式供API使用
+                        if "jpeg_data" in message_data:
+                            import base64
+                            frame_b64 = base64.b64encode(message_data["jpeg_data"]).decode('utf-8')
+                            self.latest_frames[camera_id] = {
+                                "timestamp": message_data.get("timestamp", time.time()),
+                                "frame": frame_b64,
+                                "width": message_data.get("width", 0),
+                                "height": message_data.get("height", 0)
+                            }
+                        # 不广播帧数据，太大了
+                    
+                    elif topic_str.startswith("detections."):
                         camera_id = topic_str.split(".", 1)[1]
                         self.latest_detections[camera_id] = message_data
                         self._broadcast_data("detection_update", {
@@ -279,54 +284,21 @@ class APIGateway:
                                 "positions": positions
                             })
                     
-                    elif topic_str.startswith("frame."):
+                    elif topic_str.startswith("coordinates."):
                         camera_id = topic_str.split(".", 1)[1]
-                        # 存储帧数据，转换为base64格式供API使用
-                        if "jpeg_data" in message_data:
-                            import base64
-                            frame_b64 = base64.b64encode(message_data["jpeg_data"]).decode('utf-8')
-                            self.latest_frames[camera_id] = {
-                                "timestamp": message_data.get("timestamp", time.time()),
-                                "frame": frame_b64,
-                                "width": message_data.get("width", 0),
-                                "height": message_data.get("height", 0)
-                            }
-                        # 不广播帧数据，太大了
+                        positions = message_data.get("positions", [])
+                        
+                        # 直接使用世界坐标数据
+                        if positions:
+                            self._broadcast_data("trajectory_update", {
+                                "camera_id": camera_id,
+                                "positions": positions
+                            })
                     
-                    elif topic_str == "analytics.results":
+                    elif topic_str.startswith("analytics."):
                         self.latest_analytics = message_data
                         self.latest_update_time = time.time()
                         self._broadcast_data("analytics_update", message_data)
-                
-                # 检查坐标数据
-                if self.zmq_coord_subscriber and self.zmq_coord_subscriber.poll(timeout=100):
-                    try:
-                        parts = self.zmq_coord_subscriber.recv_multipart(zmq.NOBLOCK)
-                        if len(parts) < 2:
-                            continue
-                        topic, data = parts[0], parts[1]
-                        topic_str = topic.decode()
-                        
-                        try:
-                            coord_data = msgpack.unpackb(data, strict_map_key=False)
-                        except (msgpack.exceptions.ExtraData, ValueError) as e:
-                            self.logger.warning(f"坐标消息解包失败 {topic_str}: {e}")
-                            continue
-                        
-                        if topic_str.startswith("coordinates."):
-                            camera_id = topic_str.split(".", 1)[1]
-                            positions = coord_data.get("positions", [])
-                            
-                            # 直接使用世界坐标数据
-                            if positions:
-                                self._broadcast_data("trajectory_update", {
-                                    "camera_id": camera_id,
-                                    "positions": positions
-                                })
-                    except zmq.Again:
-                        pass
-                    except Exception as e:
-                        self.logger.error(f"坐标数据接收异常: {e}")
                     
             except zmq.Again:
                 continue
@@ -504,7 +476,7 @@ async def lifespan(app: FastAPI):
     """应用生命周期管理"""
     # 启动
     env_config = config_manager.env_config
-    gateway.zmq_uri = env_config["zmq_uri"]
+    gateway.zmq_backend_uri = env_config.get("zmq_backend_uri", "ipc:///tmp/mall_backend.zmq")
     gateway.db_path = env_config["duckdb_path"]
     gateway.start()
     

@@ -216,11 +216,13 @@ class PersonDetector:
         self,
         device: str = "cpu",
         confidence_threshold: float = 0.5,
-        zmq_uri: str = "ipc:///tmp/mall.zmq"
+        zmq_backend_uri: str = "ipc:///tmp/mall_backend.zmq",
+        zmq_frontend_uri: str = "ipc:///tmp/mall_frontend.zmq"
     ):
         self.device = device
         self.confidence_threshold = confidence_threshold
-        self.zmq_uri = zmq_uri
+        self.zmq_backend_uri = zmq_backend_uri
+        self.zmq_frontend_uri = zmq_frontend_uri
         
         self.logger = get_logger("person_detector")
         
@@ -232,10 +234,10 @@ class PersonDetector:
             target_classes=[0]  # 只检测人（class_id=0）
         )
         
-        # ZMQ
+        # ZMQ - 订阅者和发布者分离
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)
-        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)
+        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)  # 从后端接收
+        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)   # 发布到前端
         
         self.running = False
         self.processing_thread: Optional[threading.Thread] = None
@@ -247,12 +249,14 @@ class PersonDetector:
         # 加载模型
         self.detector.load_model()
         
-        # 连接ZMQ
-        self.zmq_subscriber.connect(self.zmq_uri)
-        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frame.")  # 订阅所有帧
+        # 连接ZMQ - 从后端订阅帧数据
+        self.zmq_subscriber.connect(self.zmq_backend_uri)
+        self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"frames.")  # 订阅所有帧
+        self.logger.info(f"检测器订阅端连接到: {self.zmq_backend_uri}")
         
-        # 连接发布器到主ZMQ端口（不是单独的端口）
-        self.zmq_publisher.connect(self.zmq_uri)
+        # 连接ZMQ - 向前端发布检测结果
+        self.zmq_publisher.connect(self.zmq_frontend_uri)
+        self.logger.info(f"检测器发布端连接到: {self.zmq_frontend_uri}")
         
         # 启动处理线程
         self.running = True
@@ -401,9 +405,12 @@ async def main() -> None:
     setup_logging(env_config["log_level"])
     
     # 创建检测器
+    zmq_backend_uri = env_config.get("zmq_backend_uri", "ipc:///tmp/mall_backend.zmq")
+    zmq_frontend_uri = env_config.get("zmq_frontend_uri", "ipc:///tmp/mall_frontend.zmq")
     detector = PersonDetector(
         device=env_config["torch_device"],
-        zmq_uri=env_config["zmq_uri"]
+        zmq_backend_uri=zmq_backend_uri,
+        zmq_frontend_uri=zmq_frontend_uri
     )
     
     try:

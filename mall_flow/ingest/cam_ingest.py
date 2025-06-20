@@ -211,11 +211,11 @@ class FrameGrabber:
 class CameraIngestor:
     """多摄像头采集器"""
     
-    def __init__(self, zmq_uri: str = "ipc:///tmp/mall.zmq"):
-        self.zmq_uri = zmq_uri
+    def __init__(self, zmq_frontend_uri: str = "ipc:///tmp/mall_frontend.zmq"):
+        self.zmq_frontend_uri = zmq_frontend_uri
         self.logger = get_logger("camera_ingestor")
         
-        # ZMQ发布器
+        # ZMQ发布器 - 连接到代理的前端
         self.zmq_context = zmq.Context()
         self.zmq_socket = self.zmq_context.socket(zmq.PUB)
         
@@ -256,22 +256,13 @@ class CameraIngestor:
         """启动采集"""
         self.logger.info("启动摄像头采集器")
         
-        # 绑定ZMQ socket（带重试机制）
+        # 连接到ZMQ代理前端
         try:
-            self.zmq_socket.bind(self.zmq_uri)
+            self.zmq_socket.connect(self.zmq_frontend_uri)
+            self.logger.info(f"已连接到ZMQ代理前端: {self.zmq_frontend_uri}")
         except zmq.ZMQError as e:
-            if "Address already in use" in str(e) or "Address in use" in str(e):
-                self.logger.warning(f"地址已被占用，尝试清理: {self.zmq_uri}")
-                # 尝试使用不同端口或清理
-                import os
-                zmq_path = self.zmq_uri.replace("ipc://", "")
-                if os.path.exists(zmq_path):
-                    os.remove(zmq_path)
-                    self.logger.info(f"删除ZMQ文件: {zmq_path}")
-                    time.sleep(0.5)
-                    self.zmq_socket.bind(self.zmq_uri)
-            else:
-                raise e
+            self.logger.error(f"连接ZMQ代理失败: {e}")
+            raise e
         
         # 设置摄像头
         self.setup_cameras()
@@ -394,8 +385,8 @@ class CameraIngestor:
             
             packed_data = msgpack.packb(data)
             
-            # 发送 (topic + data)
-            topic = f"frame.{frame_data.camera_id}".encode()
+            # 发送 (topic + data) - 使用统一的topic格式
+            topic = f"frames.{frame_data.camera_id}".encode()
             self.zmq_socket.send_multipart([topic, packed_data], zmq.NOBLOCK)
             
         except zmq.Again:
@@ -430,7 +421,8 @@ async def main() -> None:
     setup_logging(env_config["log_level"])
     
     # 创建采集器
-    ingestor = CameraIngestor(env_config["zmq_uri"])
+    zmq_frontend_uri = env_config.get("zmq_frontend_uri", "ipc:///tmp/mall_frontend.zmq")
+    ingestor = CameraIngestor(zmq_frontend_uri)
     
     try:
         ingestor.start()

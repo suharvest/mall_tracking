@@ -369,17 +369,22 @@ class ByteTracker:
 class MultiCameraTracker:
     """多摄像头跟踪器协调器"""
     
-    def __init__(self, zmq_uri: str = "ipc:///tmp/mall.zmq"):
-        self.zmq_uri = zmq_uri
+    def __init__(
+        self, 
+        zmq_backend_uri: str = "ipc:///tmp/mall_backend.zmq",
+        zmq_frontend_uri: str = "ipc:///tmp/mall_frontend.zmq"
+    ):
+        self.zmq_backend_uri = zmq_backend_uri
+        self.zmq_frontend_uri = zmq_frontend_uri
         self.logger = get_logger("multi_camera_tracker")
         
         # 每个摄像头的跟踪器
         self.trackers: Dict[str, ByteTracker] = {}
         
-        # ZMQ
+        # ZMQ - 订阅者和发布者分离
         self.zmq_context = zmq.Context()
-        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)
-        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)
+        self.zmq_subscriber = self.zmq_context.socket(zmq.SUB)  # 从后端接收检测结果
+        self.zmq_publisher = self.zmq_context.socket(zmq.PUB)   # 发布到前端
         
         self.running = False
         self.processing_thread: Optional[threading.Thread] = None
@@ -393,12 +398,14 @@ class MultiCameraTracker:
         for camera_id in camera_list:
             self.trackers[camera_id] = ByteTracker(camera_id)
         
-        # 连接ZMQ - 从主ZMQ端口订阅检测结果
-        self.zmq_subscriber.connect(self.zmq_uri)
+        # 连接ZMQ - 从后端订阅检测结果
+        self.zmq_subscriber.connect(self.zmq_backend_uri)
         self.zmq_subscriber.setsockopt(zmq.SUBSCRIBE, b"detections.")
+        self.logger.info(f"跟踪器订阅端连接到: {self.zmq_backend_uri}")
         
-        # 连接发布器到主ZMQ端口
-        self.zmq_publisher.connect(self.zmq_uri)
+        # 连接ZMQ - 向前端发布跟踪结果
+        self.zmq_publisher.connect(self.zmq_frontend_uri)
+        self.logger.info(f"跟踪器发布端连接到: {self.zmq_frontend_uri}")
         
         # 启动处理线程
         self.running = True
@@ -519,7 +526,12 @@ async def main() -> None:
     setup_logging(env_config["log_level"])
     
     # 创建跟踪器
-    tracker = MultiCameraTracker(env_config["zmq_uri"])
+    zmq_backend_uri = env_config.get("zmq_backend_uri", "ipc:///tmp/mall_backend.zmq")
+    zmq_frontend_uri = env_config.get("zmq_frontend_uri", "ipc:///tmp/mall_frontend.zmq")
+    tracker = MultiCameraTracker(
+        zmq_backend_uri=zmq_backend_uri,
+        zmq_frontend_uri=zmq_frontend_uri
+    )
     
     try:
         tracker.start()
