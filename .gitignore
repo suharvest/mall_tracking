@@ -45,3 +45,4 @@ env/
 
 # Datasets
 citic-mtmc-dataset/
+mall_flow/utils/__pycache__/config.cpython-312.pyc

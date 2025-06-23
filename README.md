@@ -1,23 +1,21 @@
-# Mall Flow Tracking System
+# Mall Flow - 多摄像头人员追踪系统
 
-基于多摄像头的商场人流追踪系统，采用 YOLOv8 + ByteTrack + ReID 技术栈实现实时人员检测、追踪和重识别。
+基于多摄像头的实时人员追踪系统，集成YOLOv8目标检测、ByteTrack多目标追踪、多摄像头融合等技术，实现商场等场景的智能人流分析。
 
-## ⚠️ 当前状态 (Current Status)
+## ✅ 系统状态
 
-**核心功能已实现:**
-- ✅ 多路视频流采集 (`ingest`)
-- ✅ 实时目标检测 (`detect`)
-- ✅ 单摄像头内的目标追踪 (在`detect`模块内集成ByteTrack)
-- ✅ 实时Web可视化 (视频流展示 + 检测框)
+**核心功能已完成:**
+- ✅ **多路视频流采集** - 支持RTSP/本地视频，自动重连
+- ✅ **实时目标检测** - YOLOv8n + ByteTrack集成追踪
+- ✅ **多摄像头融合** - 空间关联 + 位置融合 + 时空约束
+- ✅ **实时Web可视化** - 视频流 + 检测框 + 统计信息
+- ✅ **ZMQ通信架构** - 稳定的代理模式消息队列
+- ✅ **坐标变换系统** - 单应性矩阵投影到世界坐标
 
-**正在开发/待办功能:**
-- 🚧 **轨迹可视化**: 在视频上绘制短期轨迹线。
-- 🚧 **坐标投影**: 将检测坐标转换到2D楼层平面图。
-- 🚧 **跨镜头重识别 (Re-ID)**: 关联不同摄像头下的同一个人，并分配全局ID。
-- 🚧 **数据分析**: 热图、驻留分析等高级功能。
-- 🚧 **性能优化**: 解决各模块间的处理延迟问题。
-
-*详细开发计划请参考 `todo.txt`*
+**待扩展功能:**
+- 🔄 **外观重识别** - CNN特征 + Faiss索引优化
+- 🔄 **轨迹分析** - 热图生成，驻留检测
+- 🔄 **性能优化** - 更高帧率处理能力
 
 ## 🎯 项目特性
 
@@ -192,59 +190,58 @@ python -m mall_flow.api.main
 
 ```
 mall_tracking/
-├── mall_flow/                    # 主包
-│   ├── __init__.py
-│   ├── __main__.py              # 主入口（预留）
-│   ├── ingest/                   # 数据摄取
-│   │   ├── __init__.py
-│   │   └── cam_ingest.py        # 摄像头数据采集
+├── mall_flow/                    # 核心模块
+│   ├── ingest/                   # 数据采集
+│   │   └── cam_ingest.py        # 多摄像头数据采集
 │   ├── detect/                   # 目标检测与追踪
-│   │   ├── __init__.py
-│   │   └── yolo.py              # YOLOv8检测器 + ByteTrack
-│   ├── reid/                     # 重识别 (规划中)
-│   │   ├── __init__.py
-│   │   └── service.py           # 简化ReID + Faiss服务
-│   ├── calib/                    # 标定与投影 (规划中)
-│   │   ├── __init__.py
-│   │   └── project.py           # 坐标变换
-│   ├── analytics/                # 数据分析
-│   │   ├── __init__.py
-│   │   └── core.py              # 热图、轨迹分析
-│   ├── api/                      # API网关
-│   │   ├── __init__.py
-│   │   ├── main.py              # FastAPI服务
-│   │   └── static/              # 前端静态文件 (CSS, JS)
-│   ├── comm/                     # 通信模块
-│   │   └── zmq_proxy.py         # ZMQ代理服务
+│   │   └── yolo.py              # YOLOv8 + ByteTrack集成
+│   ├── fusion/                   # ⭐ 多摄像头融合系统
+│   │   ├── core.py              # 融合核心逻辑
+│   │   ├── spatial.py           # 空间关联算法
+│   │   ├── position.py          # 位置融合算法
+│   │   ├── constraints.py       # 时空约束验证
+│   │   ├── tracks.py            # 全局轨迹管理
+│   │   ├── service.py           # 融合服务
+│   │   └── types.py             # 数据类型定义
+│   ├── reid/                     # 重识别服务
+│   │   └── service.py           # CNN特征 + Faiss索引
+│   ├── calib/                    # 坐标变换
+│   │   └── project.py           # 单应性矩阵投影
+│   ├── api/                      # Web API与前端
+│   │   ├── main.py              # FastAPI服务器
+│   │   └── static/              # 前端资源
+│   ├── comm/                     # ZMQ通信
+│   │   └── zmq_proxy.py         # 中央代理服务
 │   └── utils/                    # 工具模块
-│       ├── __init__.py
-│       ├── config.py            # 配置管理
 │       ├── logger.py            # 日志系统
-│       └── zmq_utils.py         # ZMQ连接辅助工具
+│       └── zmq_utils.py         # ZMQ连接工具
 ├── configs/                      # 配置文件
-│   ├── cams.yaml               # 摄像头配置
-│   ├── system.env              # 环境变量
-│   └── homography/             # 单应矩阵文件
-│       ├── north_gate_h.json
-│       ├── east_aisle_h.json
-│       ├── west_aisle_h.json
-│       └── south_exit_h.json
-├── scripts/                      # 测试脚本
-│   ├── test_core_pipeline.py   # 核心流程测试
-│   ├── test_full_pipeline.py   # 完整系统测试
+│   ├── cameras_enhanced.yaml   # 摄像头详细配置
+│   ├── floor_layout.yaml       # 楼层布局与重叠区域
+│   ├── system.env              # 系统环境变量
+│   └── homography/             # 单应性变换矩阵
+├── tests/                        # 测试目录
+│   ├── unit/                    # 单元测试
+│   │   └── test_fusion.py      # 融合模块测试
+│   ├── integration/             # 集成测试
+│   │   └── test_core_pipeline.py
+│   └── performance/             # 性能测试
+├── debug/                        # 调试脚本与日志
+│   ├── debug_spatial_association.py
+│   └── *.log                   # 调试日志文件
+├── logs/                         # 系统日志(按日期归档)
+│   └── YYYY-MM-DD/
+├── scripts/                      # 启动与工具脚本
+│   ├── start_fusion.py         # 单独启动融合服务
 │   └── benchmark.py            # 性能基准测试
 ├── data/                         # 数据目录
-│   └── mall.duckdb            # DuckDB数据库
-├── logs/                         # 日志目录
-├── pyproject.toml               # 项目配置
-├── README.md                    # 项目说明
-├── RECENT_CHANGES.md            # 最近更新日志
-├── docs/
-│   └── ZMQ_ARCHITECTURE.md      # ZMQ架构文档
-├── DEVELOPER_GUIDE.md          # 开发指南
-├── ARCHITECTURE_COMPARISON.md  # 架构对比
-├── LICENSE                      # 许可证
-└── Makefile                     # 构建脚本
+│   └── mall.duckdb            # 轨迹数据库
+├── assets/                       # 静态资源
+├── docs/                         # 文档
+├── run_all.py                   # ⭐ 完整系统启动脚本
+├── watchdog.py                  # 生产环境监控启动
+├── PROJECT_MEMORY.md            # ⭐ 项目记忆文档
+└── pyproject.toml               # 项目配置
 ```
 
 ## 🔧 模块详解

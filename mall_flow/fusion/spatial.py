@@ -163,17 +163,20 @@ class SpatialAssociator:
         if distance_matrix.shape[0] < 2:
             return []
             
-        # 将距离过大的设为无穷大
+        # 将距离过大的设为无穷大，并禁止自匹配
         cost_matrix = distance_matrix.copy()
         cost_matrix[cost_matrix > max_distance] = 1e6
+        
+        # 禁止自匹配
+        np.fill_diagonal(cost_matrix, 1e6)
         
         # 匈牙利算法
         row_ind, col_ind = linear_sum_assignment(cost_matrix)
         
-        # 过滤掉距离过大的匹配
+        # 过滤掉距离过大的匹配和自匹配
         valid_matches = []
         for i, j in zip(row_ind, col_ind):
-            if distance_matrix[i, j] <= max_distance:
+            if i != j and distance_matrix[i, j] <= max_distance:
                 valid_matches.append([i, j])
                 
         # 处理多对多匹配（简化版本，只处理两两匹配）

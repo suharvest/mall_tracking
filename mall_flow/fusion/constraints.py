@@ -51,11 +51,18 @@ class SpatioTemporalConstraints:
         dt = new_observation.timestamp - track.last_timestamp
         
         # 时间间隔检查
-        if dt <= 0:
+        if dt < 0:
             return ValidationResult(
                 valid=False,
                 reason="时间倒流",
                 confidence=0.0
+            )
+        elif dt == 0:
+            # 允许同时刻观测（如测试场景），但给予警告
+            return ValidationResult(
+                valid=True,
+                reason="同时刻观测",
+                confidence=0.5
             )
         
         if dt > 10.0:  # 超过10秒没有更新
