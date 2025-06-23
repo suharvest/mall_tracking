@@ -8,6 +8,7 @@ from typing import List, Dict, Optional, Any
 import zmq
 import msgpack
 import numpy as np
+import cv2
 
 from .core import MultiCameraFusion
 from .types import CameraObservation, FusedTrack
@@ -34,6 +35,9 @@ class FusionService:
         # 融合核心
         self.fusion_core = MultiCameraFusion()
         
+        # 加载单应矩阵
+        self.homography_matrices = self._load_homography_matrices()
+        
         # 运行控制
         self.running = False
         self.fusion_thread: Optional[threading.Thread] = None
@@ -53,6 +57,24 @@ class FusionService:
         }
         
         self.logger.info("多摄像头融合服务已初始化")
+    
+    def _load_homography_matrices(self) -> Dict[str, np.ndarray]:
+        """加载所有摄像头的单应矩阵"""
+        matrices = {}
+        camera_list = config_manager.get_camera_list()
+        for cam_id in camera_list:
+            try:
+                # 从文件加载单应矩阵
+                h_config = config_manager.get_homography_config(cam_id)
+                if h_config and 'homography_matrix' in h_config:
+                    matrix = np.array(h_config['homography_matrix'], dtype=np.float32)
+                    matrices[cam_id] = matrix
+                    self.logger.info(f"成功加载摄像头 {cam_id} 的单应矩阵")
+                else:
+                    self.logger.warning(f"摄像头 {cam_id} 的单应矩阵配置不存在或格式错误")
+            except Exception as e:
+                self.logger.error(f"加载摄像头 {cam_id} 的单应矩阵失败: {e}")
+        return matrices
     
     def start(self):
         """启动融合服务"""
@@ -172,18 +194,27 @@ class FusionService:
                 track_id = detection.get('track_id', -1)
                 
                 # 计算接地点（边界框底部中心）
-                image_point = ((bbox[0] + bbox[2]) / 2, bbox[3])
+                image_point = np.array([[(bbox[0] + bbox[2]) / 2, bbox[3]]], dtype=np.float32)
                 
-                # 暂时使用简单的世界坐标估计
-                # 实际应该通过投影模块计算
-                world_position = self._estimate_world_position(camera_id, image_point)
+                # 使用单应矩阵进行投影
+                h_matrix = self.homography_matrices.get(camera_id)
+                if h_matrix is not None:
+                    world_position_3d = cv2.perspectiveTransform(image_point.reshape(-1, 1, 2), h_matrix)
+                    if world_position_3d is not None and world_position_3d.shape[0] > 0:
+                        world_position = world_position_3d[0][0]
+                    else:
+                        self.logger.warning(f"摄像头 {camera_id} 的坐标投影失败")
+                        world_position = np.array([-1.0, -1.0]) # 标记为无效位置
+                else:
+                    self.logger.warning(f"未找到摄像头 {camera_id} 的单应矩阵，无法进行投影")
+                    world_position = np.array([-1.0, -1.0])
                 
                 # 创建观测对象
                 observation = CameraObservation(
                     camera_id=camera_id,
                     local_track_id=track_id,
                     bbox=tuple(bbox),
-                    image_point=image_point,
+                    image_point=image_point[0][0],
                     world_position=world_position,
                     confidence=confidence,
                     timestamp=timestamp,
@@ -200,25 +231,6 @@ class FusionService:
             self.logger.warning(f"解析轨迹数据失败: {e}")
             
         return observations
-    
-    def _estimate_world_position(self, camera_id: str, image_point: tuple) -> np.ndarray:
-        """简单的世界坐标估计（临时实现）"""
-        # 这里应该调用投影模块，暂时使用简化估计
-        
-        # 获取摄像头配置
-        camera_configs = getattr(self.fusion_core, 'camera_configs', {})
-        camera_config = camera_configs.get(camera_id, {})
-        camera_position = camera_config.get('position', [0, 0, 0])
-        
-        # 简化投影：假设人员在摄像头前方2-10米范围内
-        # 实际应该使用标定参数或单应矩阵
-        x_offset = (image_point[0] - 960) / 960 * 5  # 假设图像中心为(960, 540)
-        y_offset = np.random.uniform(2, 10)  # 随机距离，实际应该通过投影计算
-        
-        world_x = camera_position[0] + x_offset
-        world_y = camera_position[1] + y_offset
-        
-        return np.array([world_x, world_y])
     
     async def _process_fusion(self):
         """处理融合任务"""
