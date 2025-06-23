@@ -4,6 +4,7 @@ import asyncio
 import time
 import threading
 import json
+import os
 from typing import List, Dict, Optional, Any
 import zmq
 import msgpack
@@ -60,21 +61,47 @@ class FusionService:
     
     def _load_homography_matrices(self) -> Dict[str, np.ndarray]:
         """加载所有摄像头的单应矩阵"""
-        matrices = {}
-        camera_list = config_manager.get_camera_list()
-        for cam_id in camera_list:
+        h_matrices = {}
+        camera_ids = config_manager.get_camera_list()
+        if not camera_ids:
+            self.logger.error("配置文件中未找到任何摄像头信息！")
+            return {}
+
+        for cam_id in camera_ids:
             try:
-                # 从文件加载单应矩阵
-                h_config = config_manager.get_homography_config(cam_id)
-                if h_config and 'homography_matrix' in h_config:
-                    matrix = np.array(h_config['homography_matrix'], dtype=np.float32)
-                    matrices[cam_id] = matrix
-                    self.logger.info(f"成功加载摄像头 {cam_id} 的单应矩阵")
-                else:
-                    self.logger.warning(f"摄像头 {cam_id} 的单应矩阵配置不存在或格式错误")
-            except Exception as e:
-                self.logger.error(f"加载摄像头 {cam_id} 的单应矩阵失败: {e}")
-        return matrices
+                cam_info = config_manager.get_camera_config(cam_id)
+            except ValueError as e:
+                self.logger.error(f"无法获取摄像头 {cam_id} 的配置: {e}")
+                continue
+
+            if not cam_info:
+                self.logger.warning(f"获取摄像头 {cam_id} 的配置信息为空")
+                continue
+                
+            h_path = cam_info.get("homography_path")
+            if not h_path:
+                self.logger.warning(f"摄像头 {cam_id} 未配置 'homography_path'")
+                continue
+            
+            # 修正：使用绝对路径或正确的相对路径
+            full_path = config_manager.get_config_path(h_path)
+            
+            if not full_path or not os.path.exists(full_path):
+                self.logger.error(f"单应矩阵文件不存在: {h_path} (Resolved: {full_path})")
+                continue
+                
+            try:
+                with open(full_path, 'r') as f:
+                    h_data = json.load(f)
+                    h_matrices[cam_id] = np.array(h_data['homography'], dtype=np.float32)
+                self.logger.info(f"成功加载摄像头 {cam_id} 的单应矩阵: {full_path}")
+            except (IOError, json.JSONDecodeError, KeyError) as e:
+                self.logger.error(f"加载或解析单应矩阵文件失败: {full_path}, 错误: {e}")
+                
+        if not h_matrices:
+            self.logger.critical("一个单应矩阵都未能成功加载！系统将无法进行坐标投影。")
+            
+        return h_matrices
     
     def start(self):
         """启动融合服务"""
@@ -185,13 +212,13 @@ class FusionService:
             camera_id = topic.split('.')[1] if '.' in topic else 'unknown'
             
             # 解析检测数据
-            detections = data.get('detections', [])
+            detections = data.get('tracks', [])
             timestamp = data.get('timestamp', time.time())
             
             for detection in detections:
                 bbox = detection.get('bbox', [0, 0, 0, 0])
-                confidence = detection.get('confidence', 0.0)
                 track_id = detection.get('track_id', -1)
+                confidence = detection.get('confidence', 0.0)
                 
                 # 计算接地点（边界框底部中心）
                 image_point = np.array([[(bbox[0] + bbox[2]) / 2, bbox[3]]], dtype=np.float32)
@@ -209,24 +236,23 @@ class FusionService:
                     self.logger.warning(f"未找到摄像头 {camera_id} 的单应矩阵，无法进行投影")
                     world_position = np.array([-1.0, -1.0])
                 
-                # 创建观测对象
-                observation = CameraObservation(
+                reid_feature = np.array(detection.get('reid_feature', [])) if detection.get('reid_feature') else None
+
+                # 严格按照 types.py 中的定义创建对象
+                obs = CameraObservation(
                     camera_id=camera_id,
                     local_track_id=track_id,
                     bbox=tuple(bbox),
-                    image_point=image_point[0][0],
+                    image_point=tuple(image_point[0]),
                     world_position=world_position,
                     confidence=confidence,
                     timestamp=timestamp,
-                    reid_feature=None,  # 暂时没有Re-ID特征
-                    crop=None,
-                    velocity=None,
-                    occlusion_ratio=0.0,
-                    zone=None
+                    reid_feature=reid_feature
                 )
-                
-                observations.append(observation)
-                
+                self.logger.info(f"FUSION_INPUT: {obs}") # 保留此日志用于调试
+                observations.append(obs)
+            
+            return observations
         except Exception as e:
             self.logger.warning(f"解析轨迹数据失败: {e}")
             

@@ -22,7 +22,7 @@ class MultiCameraFusion:
     """多摄像头数据融合核心"""
     
     def __init__(self, config_path: str = None):
-        self.logger = get_logger("multi_camera_fusion")
+        self.logger = get_logger("fusion_core")
         
         # 加载配置
         self._load_configs(config_path)
@@ -82,6 +82,8 @@ class MultiCameraFusion:
     
     async def process_observations(self, observations: List[CameraObservation]) -> List[FusedTrack]:
         """处理多摄像头观测并融合"""
+        self.logger.info(f"FusionCore received {len(observations)} observations.")
+        
         start_time = time.time()
         
         # 更新统计
@@ -172,7 +174,7 @@ class MultiCameraFusion:
                 )
                 
                 # 2. 寻找匹配的全局轨迹或创建新轨迹
-                global_track = await self._find_or_create_track(assoc, fused_position)
+                global_track = await self._find_or_create_track(assoc.observations[0])
                 
                 # 3. 时空约束验证
                 validation_result = self.constraints_validator.validate_association(
@@ -197,32 +199,38 @@ class MultiCameraFusion:
         self.fusion_stats['fused_tracks'] = len(fused_tracks)
         return fused_tracks
     
-    async def _find_or_create_track(self, association: Association, 
-                                   fused_position: FusedPosition) -> GlobalTrack:
-        """寻找匹配的全局轨迹或创建新轨迹"""
+    async def _find_or_create_track(self, observation: CameraObservation) -> GlobalTrack:
+        """为新的观测数据寻找最佳匹配的现有轨迹，或者创建一个新轨迹"""
         
-        # 简单的距离匹配策略
+        # 步骤1: 检查是否为同一来源的直接更新
+        for track in self.track_manager.active_tracks.values():
+            if observation.camera_id in track.active_cameras and \
+               track.active_cameras[observation.camera_id].local_track_id == observation.local_track_id:
+                self.logger.info(f"DIRECT_MATCH: Obs(cam={observation.camera_id}, id={observation.local_track_id}) -> Global(id={track.global_id})")
+                track.add_observation(observation) # 假设 add_observation 会更新轨迹状态
+                return track
+
+        # 步骤2: 如果不是直接更新，则寻找空间上最近的最佳匹配
         best_match = None
-        best_distance = float('inf')
-        max_distance = 2.0  # 最大匹配距离
-        
+        min_dist = float('inf')
+
         for track in self.track_manager.active_tracks.values():
             if track.current_position is None:
                 continue
                 
-            distance = np.linalg.norm(track.current_position - fused_position.position)
-            if distance < best_distance and distance < max_distance:
-                best_distance = distance
+            dist = np.linalg.norm(track.current_position - observation.world_position)
+            if dist < min_dist:
+                min_dist = dist
                 best_match = track
         
-        if best_match is not None:
-            # 找到匹配的轨迹
-            association.global_id = best_match.global_id
+        if best_match:
+            self.logger.info(f"SPATIAL_MATCH: Obs(cam={observation.camera_id}, id={observation.track_id}) -> Global(id={best_match.global_id}) with dist={min_dist:.2f}")
+            best_match.add_observation(observation)
             return best_match
         else:
-            # 创建新轨迹
             new_track = self.track_manager.create_new_track()
-            association.global_id = new_track.global_id
+            new_track.add_observation(observation)
+            self.logger.info(f"NEW_TRACK: Created Global(id={new_track.global_id}) from Obs(cam={observation.camera_id}, id={observation.local_track_id})")
             return new_track
     
     def _create_fused_track(self, global_track: GlobalTrack, 

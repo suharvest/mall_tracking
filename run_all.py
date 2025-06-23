@@ -62,6 +62,18 @@ class AllInOneManager:
             # 为每个进程的输出创建一个监控线程
             threading.Thread(target=self._monitor_output, args=(name, process), daemon=True).start()
             
+            # 增加一个快速检查，确保进程在启动后没有立刻崩溃
+            time.sleep(0.5)
+            if process.poll() is not None:
+                self.logger.error(f"❌ 模块 {name} 在启动后立即退出！返回码: {process.returncode}")
+                # 尝试读取并打印残余的错误信息
+                stdout, stderr = process.communicate()
+                if stderr:
+                    self.logger.error(f"  - Stderr: {stderr.strip()}")
+                if stdout:
+                    self.logger.error(f"  - Stdout: {stdout.strip()}")
+                raise RuntimeError(f"模块 {name} 启动失败")
+
             return process
         except Exception as e:
             self.logger.error(f"❌ 启动模块 {name} 失败: {e}")
