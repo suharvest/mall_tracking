@@ -329,8 +329,10 @@ class APIGateway:
             }
 
             # 从配置中获取楼层尺寸
-            floor_width = config_manager.get("FLOOR_WIDTH", 30.6)
-            floor_height = config_manager.get("FLOOR_HEIGHT", 16.2)
+            floor_layout = config_manager.get_floor_layout()
+            floor_width = floor_layout.get("width", 30.6)
+            floor_height = floor_layout.get("height", 16.2)
+
             if floor_width <= 0 or floor_height <= 0:
                 self.logger.warning(f"楼层尺寸配置无效，将使用默认值。W:{floor_width}, H:{floor_height}")
                 floor_width = 30.6
