@@ -270,18 +270,16 @@ class APIGateway:
                     
                     if topic_str.startswith("frames."):
                         cam_id = topic_str.split('.')[1]
-                        # 处理帧数据，转换为base64
+                        # 优化：存储原始JPEG数据，延迟Base64编码到请求时
                         if "jpeg_data" in data:
-                            import base64
-                            frame_b64 = base64.b64encode(data["jpeg_data"]).decode('utf-8')
                             frame_data = {
                                 "timestamp": data.get("timestamp", time.time()),
-                                "jpeg_data": frame_b64,
+                                "jpeg_data": data["jpeg_data"],  # 保存原始bytes
                                 "width": data.get("width", 0),
                                 "height": data.get("height", 0)
                             }
                             self.latest_frames[cam_id] = frame_data
-                            self._broadcast_data("frame", frame_data)
+                            # 不再广播帧数据，减少WebSocket负载
                     
                     elif topic_str.startswith("tracks."):
                         cam_id = topic_str.split('.')[1]
@@ -291,6 +289,16 @@ class APIGateway:
                     elif topic_str == "coordinates.all":
                         self.latest_detections = data
                         self._broadcast_data("detections", data)
+                        
+                    elif topic_str == "fusion.global_tracks":
+                        # 处理融合轨迹数据，转换为前端期望的world_trajectory_update格式
+                        self.logger.info(f"收到融合轨迹数据: {len(data.get('global_tracks', []))} 轨迹")
+                        trajectory_data = self._process_fusion_tracks(data)
+                        if trajectory_data:
+                            self.logger.info(f"发送轨迹更新: {len(trajectory_data.get('trajectories', {}))} 轨迹")
+                            self._broadcast_data("world_trajectory_update", trajectory_data)
+                        else:
+                            self.logger.warning("融合轨迹数据处理失败或为空")
 
                     # 记录收到的消息（仅用于调试）
                     if self.total_messages_received % 100 == 0:
@@ -307,6 +315,83 @@ class APIGateway:
         
         self.logger.info("API网关数据接收循环已停止")
     
+    def _process_fusion_tracks(self, fusion_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """处理融合轨迹数据，转换为前端期望的轨迹更新格式"""
+        try:
+            global_tracks = fusion_data.get("global_tracks", [])
+            if not global_tracks:
+                return None
+            
+            # 转换为前端期望的格式
+            trajectory_update = {
+                "trajectories": {},
+                "timestamp": fusion_data.get("timestamp", time.time())
+            }
+
+            # 从配置中获取楼层尺寸
+            floor_width = config_manager.get("FLOOR_WIDTH", 30.6)
+            floor_height = config_manager.get("FLOOR_HEIGHT", 16.2)
+            if floor_width <= 0 or floor_height <= 0:
+                self.logger.warning(f"楼层尺寸配置无效，将使用默认值。W:{floor_width}, H:{floor_height}")
+                floor_width = 30.6
+                floor_height = 16.2
+
+            for track in global_tracks:
+                global_id = track.get("global_id")
+                trajectory_data = track.get("trajectory", {})
+                
+                if global_id is not None and trajectory_data:
+                    # 从trajectory.points获取轨迹点
+                    trajectory_points_raw = trajectory_data.get("points", [])
+                    
+                    if trajectory_points_raw:
+                        # 将轨迹点转换为前端坐标系
+                        trajectory_points = []
+                        
+                        for point_data in trajectory_points_raw[-50:]:  # 只保留最近50个点
+                            # 处理融合系统的轨迹点格式: {"t": timestamp, "pos": [x, y], "v": [vx, vy]}
+                            if isinstance(point_data, dict):
+                                pos = point_data.get("pos", [0, 0])
+                                timestamp = point_data.get("t", time.time())
+                                
+                                if len(pos) >= 2:
+                                    x, y = pos[0], pos[1]
+                                else:
+                                    continue
+                            else:
+                                continue
+                                
+                            # 转换到前端坐标系 (765x405像素的地图)
+                            map_x = (x / floor_width) * 765
+                            map_y = (y / floor_height) * 405
+                            
+                            trajectory_points.append({
+                                "x": map_x,
+                                "y": map_y,
+                                "timestamp": timestamp
+                            })
+                        
+                        if trajectory_points:
+                            trajectory_update["trajectories"][str(global_id)] = {
+                                "points": trajectory_points,
+                                "color": self._get_trajectory_color(global_id),
+                                "active": True
+                            }
+            
+            return trajectory_update if trajectory_update["trajectories"] else None
+            
+        except Exception as e:
+            self.logger.error(f"处理融合轨迹数据失败: {e}", exc_info=True)
+            return None
+    
+    def _get_trajectory_color(self, global_id: int) -> str:
+        """为轨迹生成颜色"""
+        colors = [
+            "#FF6B6B", "#4ECDC4", "#45B7D1", "#96CEB4", "#FFEAA7",
+            "#DDA0DD", "#98D8C8", "#F7DC6F", "#BB8FCE", "#85C1E9"
+        ]
+        return colors[global_id % len(colors)]
+
     def _broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
         """将广播任务安全地提交到事件循环，并进行速率限制"""
         
@@ -316,7 +401,7 @@ class APIGateway:
             return
         self.last_broadcast_time = current_time
 
-        message_data = json.dumps({"type": data_type, "payload": data, "timestamp": time.time()})
+        message_data = json.dumps({"type": data_type, "data": data, "timestamp": time.time()})
         try:
             loop = asyncio.get_running_loop()
             asyncio.run_coroutine_threadsafe(
@@ -341,15 +426,22 @@ class APIGateway:
 
     def get_stats(self) -> Dict[str, Any]:
         """获取API网关统计信息"""
-        return {
-            "total_messages_received": self.total_messages_received,
-            "websocket_broadcasts": self.websocket_broadcasts,
-            "active_websockets": len(self.websocket_manager.active_connections),
-            "latest_update_time": self.latest_update_time,
-            "has_db_connection": self.db_conn is not None,
-            "running": self.running,
-            "data_thread_alive": self.data_thread.is_alive() if self.data_thread else False
-        }
+        # 缓存统计信息，避免频繁计算
+        current_time = time.time()
+        if not hasattr(self, '_stats_cache') or current_time - getattr(self, '_stats_last_update', 0) > 1.0:
+            active_cameras = list(self.latest_frames.keys())
+            self._stats_cache = {
+                "total_messages_received": self.total_messages_received,
+                "websocket_broadcasts": self.websocket_broadcasts,
+                "active_websockets": len(self.websocket_manager.active_connections),
+                "active_cameras": active_cameras,
+                "latest_update_time": self.latest_update_time,
+                "has_db_connection": self.db_conn is not None,
+                "running": self.running,
+                "data_thread_alive": self.data_thread.is_alive() if self.data_thread else False
+            }
+            self._stats_last_update = current_time
+        return self._stats_cache
 
     async def _broadcaster_loop(self):
         """广播循环 - 运行在主事件循环中"""
@@ -435,13 +527,11 @@ async def health_check():
                 services={"error": "API网关未初始化"}
             )
         
+        # 快速健康检查，避免复杂计算
         services = {
             "api": "ok",
             "data_thread": "running" if gateway.data_thread and gateway.data_thread.is_alive() else "stopped",
-            "zmq_subscriber": "connected" if gateway.zmq_subscriber else "disconnected",
-            "database": "ok" if gateway.db_conn else "disconnected",
-            "running": str(gateway.running),
-            "messages_received": str(gateway.total_messages_received)
+            "running": str(gateway.running)
         }
         
         # 检查数据线程是否活跃
@@ -519,10 +609,18 @@ async def get_camera_frame(camera_id: str):
         
         track_data = gateway.latest_tracks.get(camera_id, {})
         
+        # 按需进行Base64编码
+        jpeg_data = frame_data.get("jpeg_data", b"")
+        if isinstance(jpeg_data, bytes):
+            import base64
+            frame_b64 = base64.b64encode(jpeg_data).decode('utf-8')
+        else:
+            frame_b64 = jpeg_data  # 已经是字符串
+        
         return {
             "camera_id": camera_id,
             "timestamp": frame_data.get("timestamp", time.time()),
-            "frame": frame_data.get("jpeg_data", ""),  # base64编码的JPEG数据
+            "frame": frame_b64,  # base64编码的JPEG数据
             "width": frame_data.get("width", 0),
             "height": frame_data.get("height", 0),
             "tracks": track_data.get("tracks", []),
