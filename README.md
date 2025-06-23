@@ -2,16 +2,31 @@
 
 基于多摄像头的商场人流追踪系统，采用 YOLOv8 + ByteTrack + ReID 技术栈实现实时人员检测、追踪和重识别。
 
+## ⚠️ 当前状态 (Current Status)
+
+**核心功能已实现:**
+- ✅ 多路视频流采集 (`ingest`)
+- ✅ 实时目标检测 (`detect`)
+- ✅ 单摄像头内的目标追踪 (在`detect`模块内集成ByteTrack)
+- ✅ 实时Web可视化 (视频流展示 + 检测框)
+
+**正在开发/待办功能:**
+- 🚧 **轨迹可视化**: 在视频上绘制短期轨迹线。
+- 🚧 **坐标投影**: 将检测坐标转换到2D楼层平面图。
+- 🚧 **跨镜头重识别 (Re-ID)**: 关联不同摄像头下的同一个人，并分配全局ID。
+- 🚧 **数据分析**: 热图、驻留分析等高级功能。
+- 🚧 **性能优化**: 解决各模块间的处理延迟问题。
+
+*详细开发计划请参考 `todo.txt`*
+
 ## 🎯 项目特性
 
 - **多摄像头融合**: 支持多路RTSP/本地视频流同时处理
-- **实时人员检测**: 基于YOLOv8n的高效目标检测
-- **跨镜头重识别 (Re-ID)**: CNN + Faiss HNSW实现跨摄像头人员关联，分配全局ID
-- **智能轨迹追踪**: ByteTrack算法实现稳定的单摄像头多目标追踪
-- **实时可视化**: 在视频流中实时绘制跟踪框，在2D地图上实时绘制平滑的移动轨迹
-- **坐标系统一**: 单应矩阵投影到统一楼层坐标系
+- **实时人员检测与追踪**: 基于YOLOv8n的高效目标检测，并集成了ByteTrack算法实现稳定的单摄像头多目标追踪
+- **Web API与可视化**: FastAPI提供高效的WebSocket实时数据接口，用于视频流和检测结果的实时展示
+- **（规划中）跨镜头重识别 (Re-ID)**: 计划使用CNN + Faiss HNSW实现跨摄像头人员关联
+- **（规划中）坐标系统一**: 计划通过单应矩阵将各摄像头坐标投影到统一楼层坐标系
 - **高性能架构**: 基于ZMQ代理的稳定消息队列 + DuckDB存储
-- **Web API**: FastAPI + 高效的WebSocket实时数据接口
 
 ## 🏗️ 系统架构
 
@@ -20,11 +35,10 @@
 ```mermaid
 graph TD
     subgraph "Producers"
-        Ingest
-        Detect
-        Track
-        ReID
-        Project
+        Ingest(Ingest)
+        Detect(Detect/Track)
+        ReID(ReID - 规划中)
+        Project(Project - 规划中)
     end
 
     subgraph "ZMQ Proxy"
@@ -32,21 +46,18 @@ graph TD
     end
 
     subgraph "Consumers"
-        Detect_C(Detect)
-        Track_C(Track)
-        ReID_C(ReID)
-        Project_C(Project)
+        Detect_C(Detect/Track)
+        ReID_C(ReID - 规划中)
+        Project_C(Project - 规划中)
         API_C(API Gateway)
     end
 
     Ingest --> Proxy
     Detect --> Proxy
-    Track --> Proxy
     ReID --> Proxy
     Project --> Proxy
 
     Proxy --> Detect_C
-    Proxy --> Track_C
     Proxy --> ReID_C
     Proxy --> Project_C
     Proxy --> API_C
@@ -167,7 +178,7 @@ python -m mall_flow.comm.zmq_proxy
 # 2. 然后可以按任意顺序启动其他模块
 python -m mall_flow.ingest.cam_ingest
 python -m mall_flow.detect.yolo
-python -m mall_flow.track.bytetrack
+# python -m mall_flow.track.bytetrack # (已合并到detect模块)
 python -m mall_flow.reid.service
 python -m mall_flow.calib.project
 python -m mall_flow.api.main
@@ -187,16 +198,13 @@ mall_tracking/
 │   ├── ingest/                   # 数据摄取
 │   │   ├── __init__.py
 │   │   └── cam_ingest.py        # 摄像头数据采集
-│   ├── detect/                   # 目标检测
+│   ├── detect/                   # 目标检测与追踪
 │   │   ├── __init__.py
-│   │   └── yolo.py              # YOLOv8检测器
-│   ├── track/                    # 目标追踪
-│   │   ├── __init__.py
-│   │   └── bytetrack.py         # ByteTrack追踪器
-│   ├── reid/                     # 重识别
+│   │   └── yolo.py              # YOLOv8检测器 + ByteTrack
+│   ├── reid/                     # 重识别 (规划中)
 │   │   ├── __init__.py
 │   │   └── service.py           # 简化ReID + Faiss服务
-│   ├── calib/                    # 标定与投影
+│   ├── calib/                    # 标定与投影 (规划中)
 │   │   ├── __init__.py
 │   │   └── project.py           # 坐标变换
 │   ├── analytics/                # 数据分析
@@ -256,18 +264,15 @@ mall_tracking/
 - 置信度和NMS过滤
 - 只检测人员（class_id=0）
 - 完善的消息处理和错误恢复
+- 集成了ByteTrack算法，实现单摄像头内的稳定追踪
 
 **启动**: `python -m mall_flow.detect.yolo`
 
 ### 目标追踪 (mall_flow/track/bytetrack.py)
-- ByteTrack算法，IoU匹配
-- 轨迹生命周期管理
-- 多摄像头独立跟踪
-- 低置信度目标恢复机制
-
-**启动**: `python -m mall_flow.track.bytetrack`
+- **注意**: 此独立模块已废弃，其功能已合并到 `mall_flow/detect/yolo.py` 中。
 
 ### 重识别服务 (mall_flow/reid/service.py)
+- **状态**: 规划中
 - 简化的CNN特征提取网络（512维）
 - Faiss HNSW索引加速检索
 - 全局ID关联算法
@@ -277,12 +282,14 @@ mall_tracking/
 **启动**: `python -m mall_flow.reid.service`
 
 ### 坐标投影 (mall_flow/calib/project.py)
+- **状态**: 规划中
 - 单应矩阵变换实现
 - 像素坐标→世界坐标
 - 多摄像头统一坐标系
 - 标定文件管理
 
 ### 数据分析 (mall_flow/analytics/core.py)
+- **状态**: 规划中
 - KDE密度热图生成
 - 驻留事件检测
 - 轨迹聚类分析
@@ -313,14 +320,14 @@ python scripts/test_core_pipeline.py
 # - ❌ 表示模块异常，需要检查
 ```
 
-### 完整测试
+### 完整测试 (规划中)
 
 ```bash
 # 包含ReID和Analytics模块的完整测试
 python scripts/test_full_pipeline.py
 ```
 
-### 性能基准测试
+### 性能基准测试 (规划中)
 
 ```bash
 # 运行性能测试
@@ -616,10 +623,28 @@ docker run -d --name mall-flow mall-flow:latest
 
 ### ZMQ消息格式
 
-系统通过ZMQ代理传递多个主题的消息。核心数据处理流程最终产出 `coordinates.all` 主题，供API消费。
+系统通过ZMQ代理传递多个主题的消息。`detect`模块现在发布包含追踪信息的结果。
 
 ```python
-# 最终坐标消息 (topic: "coordinates.all")
+# 检测与追踪消息 (topic: "tracks.<camera_id>")
+{
+  "camera_id": "north_gate",
+  "timestamp": 1677676800.123,
+  "frame_number": 123,
+  "detections": [
+    {
+      "bbox": [x1, y1, x2, y2],
+      "confidence": 0.9,
+      "class_id": 0,
+      "track_id": 1 # 本地追踪ID
+    }
+  ],
+  "inference_time_ms": 45.5,
+  "width": 1920,
+  "height": 1080
+}
+
+# 最终坐标消息 (topic: "coordinates.all") - 规划中
 {
   "timestamp": 1677676801.500,
   "positions": [
@@ -641,19 +666,21 @@ docker run -d --name mall-flow mall-flow:latest
   ]
 }
 
-# 视频帧的轨迹数据 (用于在视频上绘制跟踪框)
-# 通过 /api/cameras/{camera_id}/frame 端点提供
+# 前端实时帧数据 (通过WebSocket广播)
 {
-    "camera_id": "north_gate",
-    "timestamp": 1677676800.123,
-    "frame": "base64_encoded_jpeg_string",
-    "tracks": [
-        {
-            "track_id": 1, # 本地ID
-            "bbox": [x1, y1, x2, y2],
-            "confidence": 0.9
-        }
-    ]
+    "type": "frame_update",
+    "data": {
+        "camera_id": "north_gate",
+        "timestamp": 1677676800.123,
+        "frame": "base64_encoded_jpeg_string",
+        "tracks": [
+            {
+                "track_id": 1, # 本地ID
+                "bbox": [x1, y1, x2, y2],
+                "confidence": 0.9
+            }
+        ]
+    }
 }
 ```
 

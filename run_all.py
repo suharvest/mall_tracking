@@ -22,6 +22,7 @@ ALL_MODULES: List[Tuple[str, str, Optional[Dict[str, str]]]] = [
     ("zmq_proxy", "mall_flow.comm.zmq_proxy", None),
     ("ingest", "mall_flow.ingest.cam_ingest", None),
     ("detect", "mall_flow.detect.yolo", None),
+    ("fusion", "mall_flow.fusion.service", None),  # 新增融合服务
     ("reid", "mall_flow.reid.service", {"KMP_DUPLICATE_LIB_OK": "TRUE"}),
     ("project", "mall_flow.calib.project", None), # 暂时禁用，以排查bounding box显示问题
     # ("analytics", "mall_flow.analytics.core"), # 根据需要启用

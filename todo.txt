@@ -1,0 +1,28 @@
+# 后续开发任务 (Next Steps)
+
+## 1. 轨迹追踪与可视化 (Tracking & Visualization)
+- [ ] 在 `api/main.py` 中正确处理 `tracks.` 主题的数据。
+- [ ] 在前端 `static/js/main.js` 中接收轨迹数据 (本地ID和bbox)。
+- [ ] 在视频上绘制每个目标的短期历史轨迹线 (e.g., a fading line)。
+- [ ] 确保轨迹ID在单个摄像头视频流中保持稳定。
+
+## 2. 坐标投影与2D地图可视化 (Projection & 2D Map View)
+- [ ] 调试并启用 `calib/project.py` 模块。
+- [ ] 确保每个摄像头的单应性矩阵 (`homography`) 配置正确无误。
+- [ ] 在 `api/main.py` 中处理 `coordinates.all` 主题的数据，并将其广播给前端。
+- [ ] 在前端 `static/js/main.js` 中增加一个2D地图视图。
+- [ ] 在2D地图上实时绘制每个目标的（世界坐标）位置点。
+- [ ] 实现轨迹在地图上的平滑移动。
+
+## 3. 跨镜头重识别 (Re-ID)
+- [ ] 调试并启用 `reid/service.py` 模块。
+- [ ] 实现从 `tracks.` 数据中提取人员图像区域 (crops)。
+- [ ] 将图像区域发送到Re-ID服务进行特征提取和匹配，获取全局ID (Global ID)。
+- [ ] 将本地 track_id 与全局ID进行关联。
+- [ ] 在前端实现全局ID的统一显示，当同一个人出现在不同摄像头下时，显示相同的ID。
+- [ ] 在2D地图上合并属于同一全局ID的轨迹。
+
+## 4. 系统优化与完善 (Optimization & Refinement)
+- [ ] 解决 `cam_ingest` 和 `yolo` 模块之间的延迟问题，找到最佳的FPS和处理策略平衡点。
+- [ ] 完善各模块的错误处理和日志记录。
+- [ ] 增加完整的性能基准测试 (`scripts/benchmark.py`)。

@@ -31,6 +31,8 @@ dependencies = [
     "watchdog>=3.0.0",
     "python-dotenv>=1.0.0",
     "lap>=0.5.12",
+    "filterpy>=1.4.5",
+    "shapely>=2.0.7",
 ]
 
 [project.optional-dependencies]

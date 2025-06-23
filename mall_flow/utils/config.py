@@ -62,6 +62,8 @@ class ConfigManager:
         self.config_dir = Path(config_dir)
         self._env_config: Optional[Dict[str, Any]] = None
         self._camera_config: Optional[Dict[str, Any]] = None
+        self._floor_layout_config: Optional[Dict[str, Any]] = None
+        self._fusion_config: Optional[Dict[str, Any]] = None
     
     @property
     def env_config(self) -> Dict[str, Any]:
@@ -76,15 +78,40 @@ class ConfigManager:
     def camera_config(self) -> Dict[str, Any]:
         """获取摄像头配置"""
         if self._camera_config is None:
-            self._camera_config = load_config(
-                str(self.config_dir / "cams.yaml")
-            )
+            # 优先使用增强版配置
+            enhanced_config_path = self.config_dir / "cameras_enhanced.yaml"
+            if enhanced_config_path.exists():
+                self._camera_config = load_config(str(enhanced_config_path))
+            else:
+                self._camera_config = load_config(str(self.config_dir / "cams.yaml"))
         return self._camera_config
+    
+    @property
+    def floor_layout_config(self) -> Dict[str, Any]:
+        """获取楼层布局配置"""
+        if self._floor_layout_config is None:
+            layout_path = self.config_dir / "floor_layout.yaml"
+            if layout_path.exists():
+                self._floor_layout_config = load_config(str(layout_path))
+            else:
+                self._floor_layout_config = {"floor": {}}
+        return self._floor_layout_config
+    
+    @property
+    def fusion_config(self) -> Dict[str, Any]:
+        """获取融合配置"""
+        if self._fusion_config is None:
+            # 从摄像头配置中获取融合参数
+            camera_config = self.camera_config
+            self._fusion_config = camera_config.get("fusion", {})
+        return self._fusion_config
     
     def reload(self) -> None:
         """重新加载配置"""
         self._env_config = None
         self._camera_config = None
+        self._floor_layout_config = None
+        self._fusion_config = None
     
     def get_camera_list(self) -> list[str]:
         """获取摄像头列表"""
@@ -99,7 +126,32 @@ class ConfigManager:
     
     def get_floor_layout(self) -> Dict[str, Any]:
         """获取楼层布局配置"""
+        # 优先从专门的布局配置文件获取
+        floor_config = self.floor_layout_config.get("floor", {})
+        if floor_config:
+            return floor_config
+        # 回退到摄像头配置中的布局
         return self.camera_config.get("floor_layout", {})
+    
+    def get_overlap_regions(self) -> Dict[str, Any]:
+        """获取重叠区域配置"""
+        floor_layout = self.get_floor_layout()
+        return floor_layout.get("overlap_regions", {})
+    
+    def get_zone_config(self, zone_name: str) -> Optional[Dict[str, Any]]:
+        """获取特定区域配置"""
+        floor_layout = self.get_floor_layout()
+        zones = floor_layout.get("zones", {})
+        return zones.get(zone_name)
+    
+    def get_homography_config(self, camera_name: str) -> Optional[Dict[str, Any]]:
+        """获取摄像头单应矩阵配置"""
+        homography_path = self.config_dir / "homography" / f"{camera_name}_h.json"
+        if homography_path.exists():
+            import json
+            with open(homography_path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        return None
 
 
 # 全局配置管理器实例
