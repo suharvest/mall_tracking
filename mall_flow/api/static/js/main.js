@@ -24,10 +24,19 @@ class MallFlowApp {
         // Canvas相关
         this.mapCanvas = null;
         this.mapCtx = null;
+        this.cameraOverlayCanvas = null;
+        this.cameraOverlayCtx = null;
         this.videoCanvases = {}; // { cameraId: { videoCanvas, videoCtx, overlayCanvas, overlayCtx, tracks: [] } }
         
         // 布局信息
         this.floorLayout = null;
+        this.floorMapImage = null;
+        
+        // 地图显示选项
+        this.showCameraViews = false;
+        this.showZoneAnnotations = true;
+        this.showTrajectoryLines = true;
+        this.showOverlapRegions = true;
         
         this.init();
     }
@@ -68,14 +77,27 @@ class MallFlowApp {
     }
     
     initDOMElements() {
+        // 地图画布
         this.mapCanvas = document.getElementById('trajectory-map');
         this.mapCtx = this.mapCanvas.getContext('2d');
         
-        // 设置canvas分辨率
-        const rect = this.mapCanvas.getBoundingClientRect();
-        this.mapCanvas.width = rect.width * 2;
-        this.mapCanvas.height = rect.height * 2;
-        this.mapCtx.scale(2, 2);
+        // 摄像头覆盖层画布
+        this.cameraOverlayCanvas = document.getElementById('camera-overlay');
+        this.cameraOverlayCtx = this.cameraOverlayCanvas.getContext('2d');
+        
+        // 地图背景图像
+        this.floorMapImage = document.getElementById('floor-map-image');
+        
+        // 设置canvas分辨率（与图像尺寸匹配）
+        const imageWidth = 765;
+        const imageHeight = 405;
+        
+        this.mapCanvas.width = imageWidth;
+        this.mapCanvas.height = imageHeight;
+        this.cameraOverlayCanvas.width = imageWidth;
+        this.cameraOverlayCanvas.height = imageHeight;
+        
+        console.log('✅ 地图画布初始化完成:', { width: imageWidth, height: imageHeight });
     }
     
     async loadConfig() {
@@ -263,22 +285,72 @@ class MallFlowApp {
     }
     
     updateWorldTrajectories(data) {
-        if (!data.positions) return;
+        console.log('🗺️ 收到轨迹更新数据:', data);
+        
+        if (!data.trajectories) {
+            console.log('⚠️ 轨迹数据中没有trajectories字段');
+            return;
+        }
 
         const now = Date.now();
-        data.positions.forEach(pos => {
-            const { global_id, x, y } = pos;
-            if (!this.personTracks[global_id]) {
-                // 如果是新出现的轨迹，直接设置位置
-                this.personTracks[global_id] = { x, y, targetX: x, targetY: y, lastUpdate: now, active: true };
-            } else {
-                // 更新目标位置以供平滑动画使用
-                this.personTracks[global_id].targetX = x;
-                this.personTracks[global_id].targetY = y;
-                this.personTracks[global_id].lastUpdate = now;
-                this.personTracks[global_id].active = true;
+        
+        // 处理每个轨迹
+        Object.keys(data.trajectories).forEach(globalId => {
+            const trajectory = data.trajectories[globalId];
+            console.log(`📍 处理轨迹 ${globalId}:`, trajectory);
+            
+            if (!trajectory.points || trajectory.points.length === 0) {
+                console.log(`⚠️ 轨迹 ${globalId} 没有有效点数据`);
+                return;
+            }
+            
+            // 更新或创建轨迹对象
+            if (!this.trajectories[globalId]) {
+                this.trajectories[globalId] = {
+                    points: [],
+                    color: trajectory.color || this.getTrajectoryColor(globalId),
+                    active: true
+                };
+                console.log(`🆕 创建新轨迹 ${globalId}，颜色: ${this.trajectories[globalId].color}`);
+            }
+            
+            // 更新轨迹点（保留历史轨迹）
+            this.trajectories[globalId].points = trajectory.points.slice(-this.maxTrajectoryLength);
+            this.trajectories[globalId].active = trajectory.active !== false;
+            this.trajectories[globalId].lastUpdate = now;
+            
+            // 如果有轨迹点，更新当前位置用于实时显示
+            if (trajectory.points.length > 0) {
+                const latestPoint = trajectory.points[trajectory.points.length - 1];
+                if (!this.personTracks[globalId]) {
+                    this.personTracks[globalId] = {
+                        x: latestPoint.x,
+                        y: latestPoint.y,
+                        targetX: latestPoint.x,
+                        targetY: latestPoint.y,
+                        lastUpdate: now,
+                        active: true
+                    };
+                } else {
+                    // 更新目标位置以供平滑动画使用
+                    this.personTracks[globalId].targetX = latestPoint.x;
+                    this.personTracks[globalId].targetY = latestPoint.y;
+                    this.personTracks[globalId].lastUpdate = now;
+                    this.personTracks[globalId].active = true;
+                }
+                console.log(`📍 更新轨迹 ${globalId} 位置: (${latestPoint.x.toFixed(1)}, ${latestPoint.y.toFixed(1)})`);
             }
         });
+        
+        console.log(`✅ 轨迹更新完成，当前活跃轨迹数: ${Object.keys(this.trajectories).length}`);
+    }
+    
+    getTrajectoryColor(globalId) {
+        const colors = [
+            "#FF6B6B", "#4ECDC4", "#45B7D1", "#96CEB4", "#FFEAA7",
+            "#DDA0DD", "#98D8C8", "#F7DC6F", "#BB8FCE", "#85C1E9"
+        ];
+        return colors[parseInt(globalId) % colors.length];
     }
     
     updateVideoFrame(cameraId, frameData) {
@@ -522,6 +594,30 @@ class MallFlowApp {
             console.log('🌡️ 热力图:', this.showHeatmap ? '开启' : '关闭');
         });
         
+        // 摄像头视野切换
+        document.getElementById('toggle-cameras').addEventListener('click', () => {
+            this.showCameraViews = !this.showCameraViews;
+            console.log('📹 摄像头视野:', this.showCameraViews ? '开启' : '关闭');
+        });
+        
+        // 区域标注切换
+        document.getElementById('toggle-zones').addEventListener('click', () => {
+            this.showZoneAnnotations = !this.showZoneAnnotations;
+            console.log('🏗️ 区域标注:', this.showZoneAnnotations ? '开启' : '关闭');
+        });
+        
+        // 重叠区域切换
+        document.getElementById('toggle-overlaps').addEventListener('click', () => {
+            this.showOverlapRegions = !this.showOverlapRegions;
+            console.log('🔄 重叠区域:', this.showOverlapRegions ? '开启' : '关闭');
+        });
+        
+        // 轨迹线显示切换
+        document.getElementById('show-trajectories').addEventListener('change', (e) => {
+            this.showTrajectoryLines = e.target.checked;
+            console.log('📈 轨迹线显示:', this.showTrajectoryLines ? '开启' : '关闭');
+        });
+        
         // 轨迹长度调整
         document.getElementById('trajectory-length').addEventListener('input', (e) => {
             this.maxTrajectoryLength = parseInt(e.target.value);
@@ -642,12 +738,12 @@ class MallFlowApp {
         if (!this.mapCtx || !this.floorLayout) return;
 
         const now = Date.now();
-        const { width, height } = this.mapCanvas;
-        const canvasWidth = width / 2;
-        const canvasHeight = height / 2;
+        const canvasWidth = this.mapCanvas.width;
+        const canvasHeight = this.mapCanvas.height;
 
+        // 清除画布
         this.mapCtx.clearRect(0, 0, canvasWidth, canvasHeight);
-        this.drawFloorLayout(canvasWidth, canvasHeight);
+        this.cameraOverlayCtx.clearRect(0, 0, canvasWidth, canvasHeight);
 
         // 清理过期的轨迹
         this.cleanupInactiveTracks(now);
@@ -676,132 +772,339 @@ class MallFlowApp {
             }
         });
 
-        this.drawTrajectories(canvasWidth, canvasHeight);
+        // 绘制各个层级
+        this.drawZoneAnnotations();
+        this.drawCameraViews();
+        this.drawOverlapRegions();
+        this.drawTrajectories();
+        this.drawCurrentPositions();
     }
     
-    drawFloorLayout(canvasWidth, canvasHeight) {
+    drawZoneAnnotations() {
+        if (!this.showZoneAnnotations || !this.floorLayout || !this.floorLayout.floor) return;
+        
         try {
-            // 支持新的zones数据结构
-            const zones = this.floorLayout.zones || this.floorLayout.areas;
+            const zones = this.floorLayout.floor.zones;
+            if (!zones) return;
             
-            if (!this.floorLayout || !zones) {
-                console.warn('⚠️ 楼层布局数据不完整');
-                return;
-            }
+            const { width: layoutWidth, height: layoutHeight } = this.floorLayout.floor.dimensions;
+            const { width: imageWidth, height: imageHeight } = this.floorLayout.floor.map_image;
             
-            const { width: layoutWidth, height: layoutHeight } = this.floorLayout;
+            // 计算从世界坐标到画布坐标的缩放比例
+            const scaleX = imageWidth / layoutWidth;
+            const scaleY = imageHeight / layoutHeight;
             
-            if (!layoutWidth || !layoutHeight || !zones) {
-                console.warn('⚠️ 楼层布局参数无效');
-                return;
-            }
-            
-            // 计算缩放比例
-            const scaleX = canvasWidth / layoutWidth;
-            const scaleY = canvasHeight / layoutHeight;
-            
-            // 绘制区域
-            Object.entries(zones).forEach(([zoneName, bounds]) => {
+            // 在轨迹画布上绘制区域标注
+            Object.entries(zones).forEach(([zoneName, zoneData]) => {
                 try {
+                    const bounds = zoneData.rect;
                     if (!bounds || !Array.isArray(bounds) || bounds.length < 2) {
-                        console.warn(`⚠️ 区域 ${zoneName} 边界数据无效`);
                         return;
                     }
                     
                     const [[x1, y1], [x2, y2]] = bounds;
                     
-                    if (typeof x1 !== 'number' || typeof y1 !== 'number' || 
-                        typeof x2 !== 'number' || typeof y2 !== 'number') {
-                        console.warn(`⚠️ 区域 ${zoneName} 坐标数据无效`);
-                        return;
-                    }
-                    
-                    // 转换坐标
+                    // 转换坐标到画布坐标
                     const canvasX1 = x1 * scaleX;
                     const canvasY1 = y1 * scaleY;
                     const canvasX2 = x2 * scaleX;
                     const canvasY2 = y2 * scaleY;
                     
-                    // 根据CITIC区域名称设置样式
-                    if (zoneName.includes('hall')) {
-                        this.mapCtx.fillStyle = 'rgba(52, 152, 219, 0.3)';  // 蓝色 - 大厅区域
-                        this.mapCtx.strokeStyle = '#3498db';
-                    } else if (zoneName.includes('corridor') || zoneName.includes('PF') || zoneName.includes('PC')) {
-                        this.mapCtx.fillStyle = 'rgba(155, 89, 182, 0.3)';  // 紫色 - 走廊通道
-                        this.mapCtx.strokeStyle = '#9b59b6';
-                    } else if (zoneName.includes('showroom')) {
-                        this.mapCtx.fillStyle = 'rgba(230, 126, 34, 0.3)';  // 橙色 - 展示厅
-                        this.mapCtx.strokeStyle = '#e67e22';
-                    } else if (zoneName.includes('escalator')) {
-                        this.mapCtx.fillStyle = 'rgba(241, 196, 15, 0.3)';  // 黄色 - 电梯区
-                        this.mapCtx.strokeStyle = '#f1c40f';
-                    } else if (zoneName.includes('outside')) {
-                        this.mapCtx.fillStyle = 'rgba(46, 204, 113, 0.3)';  // 绿色 - 室外区域
-                        this.mapCtx.strokeStyle = '#2ecc71';
-                    } else {
-                        this.mapCtx.fillStyle = 'rgba(149, 165, 166, 0.3)';  // 灰色 - 其他区域
-                        this.mapCtx.strokeStyle = '#95a5a6';
+                    // 根据区域类型设置样式
+                    const type = zoneData.type;
+                    let fillColor, strokeColor;
+                    
+                    switch (type) {
+                        case 'hall':
+                            fillColor = 'rgba(52, 152, 219, 0.2)';
+                            strokeColor = '#3498db';
+                            break;
+                        case 'corridor':
+                            fillColor = 'rgba(155, 89, 182, 0.2)';
+                            strokeColor = '#9b59b6';
+                            break;
+                        case 'room':
+                            fillColor = 'rgba(230, 126, 34, 0.2)';
+                            strokeColor = '#e67e22';
+                            break;
+                        case 'escalator':
+                            fillColor = 'rgba(241, 196, 15, 0.2)';
+                            strokeColor = '#f1c40f';
+                            break;
+                        case 'outside':
+                            fillColor = 'rgba(46, 204, 113, 0.2)';
+                            strokeColor = '#2ecc71';
+                            break;
+                        default:
+                            fillColor = 'rgba(149, 165, 166, 0.2)';
+                            strokeColor = '#95a5a6';
                     }
                     
                     // 绘制区域
+                    this.mapCtx.fillStyle = fillColor;
+                    this.mapCtx.strokeStyle = strokeColor;
+                    this.mapCtx.lineWidth = 2;
+                    
                     this.mapCtx.fillRect(canvasX1, canvasY1, canvasX2 - canvasX1, canvasY2 - canvasY1);
                     this.mapCtx.strokeRect(canvasX1, canvasY1, canvasX2 - canvasX1, canvasY2 - canvasY1);
                     
-                    // 绘制标签
+                    // 绘制区域名称
                     this.mapCtx.fillStyle = '#2c3e50';
-                    this.mapCtx.font = '12px Arial';
-                    this.mapCtx.fillText(zoneName, canvasX1 + 5, canvasY1 + 15);
+                    this.mapCtx.font = 'bold 12px Arial';
+                    this.mapCtx.fillText(zoneData.name || zoneName, canvasX1 + 5, canvasY1 + 18);
                     
                 } catch (areaError) {
                     console.error(`❌ 绘制区域 ${zoneName} 失败:`, areaError);
                 }
             });
         } catch (error) {
-            console.error('❌ 绘制楼层布局失败:', error);
+            console.error('❌ 绘制区域标注失败:', error);
         }
     }
     
-    drawTrajectories(canvasWidth, canvasHeight) {
-        const { width: layoutWidth, height: layoutHeight } = this.floorLayout;
-        const scaleX = canvasWidth / layoutWidth;
-        const scaleY = canvasHeight / layoutHeight;
+    drawCameraViews() {
+        if (!this.showCameraViews || !this.cameras || !this.floorLayout || !this.floorLayout.floor) return;
+        
+        const { width: layoutWidth, height: layoutHeight } = this.floorLayout.floor.dimensions;
+        const { width: imageWidth, height: imageHeight } = this.floorLayout.floor.map_image;
+        
+        // 计算从世界坐标到画布坐标的缩放比例
+        const scaleX = imageWidth / layoutWidth;
+        const scaleY = imageHeight / layoutHeight;
+        
+        // 在摄像头覆盖层画布上绘制
+        Object.entries(this.cameras).forEach(([cameraId, config]) => {
+            try {
+                const polygon = config.visibility_polygon;
+                if (!polygon || !Array.isArray(polygon) || polygon.length < 3) {
+                    console.warn(`⚠️ 摄像头 ${cameraId} 没有有效的可见区域多边形`);
+                    return;
+                }
+                
+                // 设置摄像头特定的颜色
+                const cameraColors = {
+                    'HallWide': 'rgba(52, 152, 219, 0.3)',
+                    'HallSeg': 'rgba(155, 89, 182, 0.3)',
+                    'PC': 'rgba(230, 126, 34, 0.3)',
+                    'PF': 'rgba(241, 196, 15, 0.3)',
+                    'Showroom': 'rgba(231, 76, 60, 0.3)'
+                };
+                
+                const fillColor = cameraColors[cameraId] || 'rgba(149, 165, 166, 0.3)';
+                const strokeColor = fillColor.replace('0.3', '0.8');
+                
+                this.cameraOverlayCtx.fillStyle = fillColor;
+                this.cameraOverlayCtx.strokeStyle = strokeColor;
+                this.cameraOverlayCtx.lineWidth = 2;
+                
+                // 绘制多边形
+                this.cameraOverlayCtx.beginPath();
+                polygon.forEach((point, index) => {
+                    const [x, y] = point;
+                    const canvasX = x * scaleX;
+                    const canvasY = y * scaleY;
+                    
+                    if (index === 0) {
+                        this.cameraOverlayCtx.moveTo(canvasX, canvasY);
+                    } else {
+                        this.cameraOverlayCtx.lineTo(canvasX, canvasY);
+                    }
+                });
+                this.cameraOverlayCtx.closePath();
+                this.cameraOverlayCtx.fill();
+                this.cameraOverlayCtx.stroke();
+                
+                // 绘制摄像头位置点
+                const position = config.position;
+                if (position && position.length >= 2) {
+                    const [camX, camY] = position;
+                    const canvasCamX = camX * scaleX;
+                    const canvasCamY = camY * scaleY;
+                    
+                    // 绘制摄像头图标
+                    this.cameraOverlayCtx.fillStyle = '#2c3e50';
+                    this.cameraOverlayCtx.beginPath();
+                    this.cameraOverlayCtx.arc(canvasCamX, canvasCamY, 4, 0, 2 * Math.PI);
+                    this.cameraOverlayCtx.fill();
+                    
+                    // 绘制摄像头标签
+                    this.cameraOverlayCtx.font = 'bold 10px Arial';
+                    this.cameraOverlayCtx.fillStyle = '#2c3e50';
+                    this.cameraOverlayCtx.fillText(cameraId, canvasCamX + 6, canvasCamY - 6);
+                }
+                
+            } catch (error) {
+                console.error(`❌ 绘制摄像头 ${cameraId} 视野失败:`, error);
+            }
+        });
+    }
+    
+    drawOverlapRegions() {
+        if (!this.showOverlapRegions || !this.floorLayout || !this.floorLayout.floor) return;
+        
+        const overlapRegions = this.floorLayout.floor.overlap_regions;
+        if (!overlapRegions) return;
+        
+        const { width: layoutWidth, height: layoutHeight } = this.floorLayout.floor.dimensions;
+        const { width: imageWidth, height: imageHeight } = this.floorLayout.floor.map_image;
+        
+        // 计算从世界坐标到画布坐标的缩放比例
+        const scaleX = imageWidth / layoutWidth;
+        const scaleY = imageHeight / layoutHeight;
+        
+        // 在轨迹画布上绘制重叠区域
+        Object.entries(overlapRegions).forEach(([regionName, regionData]) => {
+            try {
+                const area = regionData.area;
+                const cameras = regionData.cameras;
+                
+                if (!area || !Array.isArray(area) || area.length < 2) {
+                    console.warn(`⚠️ 重叠区域 ${regionName} 没有有效的区域定义`);
+                    return;
+                }
+                
+                const [[x1, y1], [x2, y2]] = area;
+                
+                // 转换坐标到画布坐标
+                const canvasX1 = x1 * scaleX;
+                const canvasY1 = y1 * scaleY;
+                const canvasX2 = x2 * scaleX;
+                const canvasY2 = y2 * scaleY;
+                
+                // 重叠区域使用独特的颜色和样式
+                this.mapCtx.fillStyle = 'rgba(255, 87, 34, 0.4)';  // 橙红色，更高透明度
+                this.mapCtx.strokeStyle = '#FF5722';
+                this.mapCtx.lineWidth = 3;
+                this.mapCtx.setLineDash([5, 5]);  // 虚线样式
+                
+                // 绘制矩形区域
+                this.mapCtx.fillRect(canvasX1, canvasY1, canvasX2 - canvasX1, canvasY2 - canvasY1);
+                this.mapCtx.strokeRect(canvasX1, canvasY1, canvasX2 - canvasX1, canvasY2 - canvasY1);
+                
+                // 重置线型
+                this.mapCtx.setLineDash([]);
+                
+                // 绘制重叠区域标签
+                this.mapCtx.fillStyle = '#FFFFFF';
+                this.mapCtx.font = 'bold 11px Arial';
+                const labelText = `${regionName}`;
+                const labelX = canvasX1 + 5;
+                const labelY = canvasY1 + 15;
+                
+                // 绘制标签背景
+                const textMetrics = this.mapCtx.measureText(labelText);
+                this.mapCtx.fillStyle = 'rgba(255, 87, 34, 0.9)';
+                this.mapCtx.fillRect(labelX - 3, labelY - 12, textMetrics.width + 6, 16);
+                
+                // 绘制标签文字
+                this.mapCtx.fillStyle = '#FFFFFF';
+                this.mapCtx.fillText(labelText, labelX, labelY);
+                
+                // 绘制相关摄像头信息
+                if (cameras && cameras.length > 0) {
+                    const cameraText = cameras.join(' + ');
+                    this.mapCtx.font = '9px Arial';
+                    this.mapCtx.fillStyle = '#FFFFFF';
+                    this.mapCtx.fillText(cameraText, labelX, labelY + 14);
+                }
+                
+            } catch (error) {
+                console.error(`❌ 绘制重叠区域 ${regionName} 失败:`, error);
+            }
+        });
+    }
+    
+    drawTrajectories() {
+        if (!this.showTrajectoryLines) {
+            console.log('🚫 轨迹线显示已禁用');
+            return;
+        }
+        
+        console.log(`🎨 开始绘制轨迹，当前轨迹数: ${Object.keys(this.trajectories).length}`);
+        
+        let drawnCount = 0;
         
         // 绘制历史轨迹线
-        Object.values(this.trajectories).forEach(trajectory => {
-            if (trajectory.points.length < 2) return;
-            this.mapCtx.strokeStyle = trajectory.color;
-            this.mapCtx.lineWidth = 1.5;
-            this.mapCtx.globalAlpha = 0.7;
+        Object.entries(this.trajectories).forEach(([globalId, trajectory]) => {
+            if (!trajectory.points || trajectory.points.length < 2) {
+                console.log(`⚠️ 轨迹 ${globalId} 点数不足: ${trajectory.points ? trajectory.points.length : 0}`);
+                return;
+            }
+            
+            console.log(`🖊️ 绘制轨迹 ${globalId}，点数: ${trajectory.points.length}，颜色: ${trajectory.color}`);
+            
+            this.mapCtx.strokeStyle = trajectory.color || '#FF6B6B';
+            this.mapCtx.lineWidth = 3;
+            this.mapCtx.globalAlpha = 0.8;
             this.mapCtx.beginPath();
+            
             trajectory.points.forEach((point, index) => {
-                const canvasX = point.x * scaleX;
-                const canvasY = point.y * scaleY;
-                if (index === 0) this.mapCtx.moveTo(canvasX, canvasY);
-                else this.mapCtx.lineTo(canvasX, canvasY);
+                // API已经转换为像素坐标，直接使用
+                const canvasX = point.x;
+                const canvasY = point.y;
+                
+                if (index === 0) {
+                    this.mapCtx.moveTo(canvasX, canvasY);
+                    console.log(`📍 轨迹 ${globalId} 起点: (${canvasX.toFixed(1)}, ${canvasY.toFixed(1)})`);
+                } else {
+                    this.mapCtx.lineTo(canvasX, canvasY);
+                }
             });
+            
             this.mapCtx.stroke();
             this.mapCtx.globalAlpha = 1.0;
+            drawnCount++;
         });
-
+        
+        console.log(`✅ 完成绘制 ${drawnCount} 条轨迹线`);
+    }
+    
+    drawCurrentPositions() {
+        console.log(`👥 开始绘制当前位置，活跃人员数: ${Object.keys(this.personTracks).length}`);
+        
+        let drawnCount = 0;
+        
         // 绘制当前人员位置
         Object.entries(this.personTracks).forEach(([id, track]) => {
             if (!track.active) return;
             
-            const canvasX = track.x * scaleX;
-            const canvasY = track.y * scaleY;
+            // API已经转换为像素坐标，直接使用
+            const canvasX = track.x;
+            const canvasY = track.y;
             const color = this.trajectories[id]?.color || '#e74c3c';
 
-            // 绘制代表人的圆点
+            console.log(`👤 绘制人员 ${id} 位置: (${canvasX.toFixed(1)}, ${canvasY.toFixed(1)})，颜色: ${color}`);
+
+            // 绘制代表人的圆点（带白色边框）
+            this.mapCtx.fillStyle = '#ffffff';
+            this.mapCtx.beginPath();
+            this.mapCtx.arc(canvasX, canvasY, 7, 0, 2 * Math.PI);
+            this.mapCtx.fill();
+            
             this.mapCtx.fillStyle = color;
             this.mapCtx.beginPath();
             this.mapCtx.arc(canvasX, canvasY, 5, 0, 2 * Math.PI);
             this.mapCtx.fill();
             
-            // 绘制ID
+            // 绘制ID标签（带背景）
+            this.mapCtx.font = 'bold 11px Arial';
+            const text = `ID:${id}`;
+            const textMetrics = this.mapCtx.measureText(text);
+            const textX = canvasX + 10;
+            const textY = canvasY - 10;
+            
+            // 绘制标签背景
+            this.mapCtx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+            this.mapCtx.fillRect(textX - 2, textY - 12, textMetrics.width + 4, 14);
+            
+            // 绘制标签文字
             this.mapCtx.fillStyle = '#2c3e50';
-            this.mapCtx.font = '12px Arial';
-            this.mapCtx.fillText(id, canvasX + 8, canvasY - 8);
+            this.mapCtx.fillText(text, textX, textY);
+            
+            drawnCount++;
         });
+        
+        console.log(`✅ 完成绘制 ${drawnCount} 个当前位置`);
     }
     
     generateTrajectoryColor(globalId) {

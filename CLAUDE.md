@@ -329,3 +329,59 @@ curl "http://127.0.0.1:8000/healthz"
 3. **实时性**: 流式处理，低延迟设计 (<20ms融合)
 4. **可扩展性**: 支持动态添加摄像头和算法
 5. **可观测性**: 完整的日志和调试工具链
+
+## 前端地图可视化系统 (2025-06-23 新增)
+
+### 🗺️ 核心功能已完成
+- ✅ **楼层平面图集成**: 真实CITIC楼层图作为地图背景
+- ✅ **实时轨迹渲染**: 平滑动画显示人员移动轨迹
+- ✅ **摄像头视野显示**: 可视化摄像头覆盖区域和位置
+- ✅ **重叠区域高亮**: 多摄像头融合区域特殊标注
+- ✅ **区域类型标注**: 大厅、走廊、展厅等功能区域分类
+- ✅ **交互式控制**: 图层开关，参数调节，数据清除
+
+### 技术实现要点
+- **坐标系统**: 世界坐标 → 画布坐标的精确缩放转换
+- **多层渲染**: 背景图像 + Canvas叠加 + 摄像头覆盖层
+- **实时更新**: WebSocket数据流 + requestAnimationFrame渲染循环
+- **性能优化**: 轨迹点限制，内存清理，平滑插值
+
+### 关键文件位置
+- **前端模板**: `mall_flow/api/templates/index.html` - 地图HTML结构
+- **样式文件**: `mall_flow/api/static/css/main.css` - 地图可视化样式
+- **JavaScript**: `mall_flow/api/static/js/main.js` - 地图渲染逻辑
+- **地图资源**: `mall_flow/api/static/images/citic_map_765x405_cps.png`
+- **布局配置**: `configs/floor_layout.yaml` - 楼层布局和区域定义
+- **摄像头配置**: `configs/cameras_enhanced.yaml` - 包含visibility_polygon
+
+### 前端功能特性
+```javascript
+// 地图显示选项
+- showCameraViews: 摄像头视野开关
+- showZoneAnnotations: 区域标注开关  
+- showOverlapRegions: 重叠区域开关
+- showTrajectoryLines: 轨迹线开关
+- maxTrajectoryLength: 轨迹历史长度控制
+```
+
+### 可视化层级结构
+```
+1. 地图背景图像 (最底层)
+2. 区域标注 (大厅、走廊等)
+3. 摄像头视野范围 (可切换)
+4. 重叠区域高亮 (融合关键区域)
+5. 历史轨迹线 (平滑路径)
+6. 当前人员位置 (实时圆点 + ID标签)
+```
+
+### API端点支持
+- `GET /api/floor-layout` - 获取楼层布局配置
+- `GET /api/cameras` - 获取摄像头配置 (含视野多边形)
+- `GET /static/images/citic_map_765x405_cps.png` - 地图图像资源
+- `WebSocket /ws` - 实时轨迹数据流
+
+### 图例与交互
+- **颜色编码**: 不同区域类型使用标准化颜色方案
+- **虚线样式**: 重叠区域使用橙红色虚线边框特殊标识
+- **动态标签**: 摄像头位置和区域名称实时显示
+- **平滑动画**: 轨迹移动使用线性插值避免跳跃

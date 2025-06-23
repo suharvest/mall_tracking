@@ -160,12 +160,40 @@ body {
     position: relative;
 }
 
-#trajectory-map {
+.map-wrapper {
+    position: relative;
     width: 100%;
-    height: 400px;
+    max-width: 765px;
+    margin: 0 auto;
     border: 2px solid #bdc3c7;
     border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+
+#floor-map-image {
+    width: 100%;
+    height: auto;
+    display: block;
     background: #ecf0f1;
+}
+
+#trajectory-map, #camera-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+
+#camera-overlay {
+    pointer-events: none;
+    z-index: 1;
+}
+
+#trajectory-map {
+    z-index: 2;
 }
 
 .map-controls {
@@ -193,6 +221,61 @@ body {
 
 .btn:active {
     transform: translateY(1px);
+}
+
+/* 地图图例样式 */
+.map-legend {
+    margin-top: 15px;
+    padding: 15px;
+    background: #f8f9fa;
+    border-radius: 8px;
+    border: 1px solid #dee2e6;
+}
+
+.map-legend h4 {
+    color: #2c3e50;
+    margin-bottom: 10px;
+    font-size: 1em;
+}
+
+.legend-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 5px 0;
+    font-size: 0.9em;
+}
+
+.legend-color {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border: 1px solid #bdc3c7;
+}
+
+.legend-color.hall {
+    background: rgba(52, 152, 219, 0.6);
+}
+
+.legend-color.corridor {
+    background: rgba(155, 89, 182, 0.6);
+}
+
+.legend-color.showroom {
+    background: rgba(230, 126, 34, 0.6);
+}
+
+.legend-color.escalator {
+    background: rgba(241, 196, 15, 0.6);
+}
+
+.legend-color.outside {
+    background: rgba(46, 204, 113, 0.6);
+}
+
+.legend-color.overlap {
+    background: rgba(255, 87, 34, 0.6);
+    border: 2px dashed #FF5722;
 }
 
 /* 分析统计样式 */

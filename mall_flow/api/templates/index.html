@@ -38,15 +38,37 @@
 
             <!-- 地图轨迹区域 -->
             <div class="map-section">
-                <h2>🗺️ 轨迹地图</h2>
+                <h2>🗺️ CITIC楼层实时轨迹地图</h2>
                 <div class="map-container">
-                    <canvas id="trajectory-map" width="800" height="600"></canvas>
+                    <div class="map-wrapper">
+                        <!-- 背景地图图像 -->
+                        <img id="floor-map-image" src="/static/images/citic_map_765x405_cps.png" alt="CITIC楼层图" />
+                        <!-- 轨迹绘制画布 -->
+                        <canvas id="trajectory-map" width="765" height="405"></canvas>
+                        <!-- 摄像头覆盖区域画布 -->
+                        <canvas id="camera-overlay" width="765" height="405"></canvas>
+                    </div>
                     <div class="map-controls">
                         <button id="clear-trajectories" class="btn">清除轨迹</button>
                         <button id="toggle-heatmap" class="btn">热力图</button>
+                        <button id="toggle-cameras" class="btn">摄像头视野</button>
+                        <button id="toggle-zones" class="btn">区域标注</button>
+                        <button id="toggle-overlaps" class="btn">重叠区域</button>
                         <label>
                             轨迹长度: <input type="range" id="trajectory-length" min="10" max="100" value="50">
                         </label>
+                        <label>
+                            <input type="checkbox" id="show-trajectories" checked> 显示轨迹线
+                        </label>
+                    </div>
+                    <div class="map-legend">
+                        <h4>图例</h4>
+                        <div class="legend-item"><div class="legend-color hall"></div>大厅区域</div>
+                        <div class="legend-item"><div class="legend-color corridor"></div>走廊通道</div>
+                        <div class="legend-item"><div class="legend-color showroom"></div>展示厅</div>
+                        <div class="legend-item"><div class="legend-color escalator"></div>扶梯区</div>
+                        <div class="legend-item"><div class="legend-color outside"></div>室外区域</div>
+                        <div class="legend-item"><div class="legend-color overlap"></div>多摄像头融合区</div>
                     </div>
                 </div>
             </div>

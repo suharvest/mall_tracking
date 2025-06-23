@@ -1,5 +1,6 @@
 """ReID重识别服务模块"""
 
+import os
 import asyncio
 import time
 import threading
@@ -16,8 +17,12 @@ from collections import defaultdict
 import grpc
 from concurrent import futures
 
+# 修复OpenMP库冲突 - 必须在导入其他模块前设置
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
 from ..utils import get_logger, config_manager, Timer, MetricsLogger
 from ..utils.zmq_utils import create_pub_socket, create_sub_socket
+from .torchreid_extractor import TorchReidExtractor
 
 
 # 移除对 bytetrack 的依赖，定义一个简单的本地 Track 类
@@ -504,10 +509,29 @@ class ReIDService:
         
         # 核心组件
         env_config = config_manager.env_config
-        self.feature_extractor = FeatureExtractor(env_config.get("torch_device", "cpu"))
+        device = env_config.get("torch_device", "cpu")
+        
+        # 优先使用TorchReid OSNet，但强制使用CPU以确保稳定性
+        try:
+            # 强制ReID使用CPU，因为测试显示CPU更快更稳定
+            reid_device = "cpu"
+            if device != "cpu":
+                self.logger.info(f"系统配置为{device}，但ReID强制使用CPU以确保稳定性和性能")
+                
+            self.feature_extractor = TorchReidExtractor(
+                model_name="osnet_x0_5",
+                device=reid_device
+            )
+            model_info = self.feature_extractor.get_model_info()
+            self.logger.info(f"使用TorchReid OSNet特征提取器: {model_info}")
+        except Exception as e:
+            self.logger.warning(f"TorchReid OSNet加载失败，使用简单模型: {e}")
+            self.feature_extractor = FeatureExtractor(device)
         self.faiss_index = FaissIndex()
+        # 调整OSNet的阈值 - OSNet有更好的区分度，可以使用更保守的阈值
+        reid_threshold = 0.3 if isinstance(self.feature_extractor, TorchReidExtractor) else 0.55
         self.global_tracker = GlobalTracker(
-            similarity_threshold=env_config.get("reid_threshold", 0.55),
+            similarity_threshold=env_config.get("reid_threshold", reid_threshold),
             max_distance=env_config.get("reid_max_distance", 5.0),
             time_window=env_config.get("reid_time_window", 1.0)
         )
@@ -575,7 +599,11 @@ class ReIDService:
         self.logger.info("ReID服务已停止")
     
     def _processing_loop(self) -> None:
-        """统一处理循环，处理帧和轨迹"""
+        """统一处理循环，处理帧和轨迹 - 增强稳定性版本"""
+        consecutive_errors = 0
+        last_gc_time = time.time()
+        processed_messages = 0
+        
         while self.running:
             try:
                 if self.zmq_subscriber.poll(timeout=1000):
@@ -587,55 +615,166 @@ class ReIDService:
                     topic, data = parts
                     topic_str = topic.decode()
                     
-                    message_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
+                    try:
+                        message_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
+                    except Exception as e:
+                        self.logger.warning(f"消息解包失败 {topic_str}: {e}")
+                        continue
+
+                    # 限制内存使用 - 跳过过大的消息
+                    if len(data) > 5 * 1024 * 1024:  # 5MB限制
+                        self.logger.warning(f"跳过过大消息: {len(data)} bytes from {topic_str}")
+                        continue
 
                     if topic_str.startswith("frames."):
-                        # 处理帧数据 -> 缓存
+                        # 处理帧数据 -> 缓存，但限制缓存大小
                         camera_id = topic_str.split(".", 1)[1]
-                        self.frame_cache[camera_id] = message_data["jpeg_data"]
-                        self.cache_timestamps[camera_id] = message_data["timestamp"]
+                        
+                        # 验证JPEG数据
+                        jpeg_data = message_data.get("jpeg_data")
+                        if jpeg_data and len(jpeg_data) < 2 * 1024 * 1024:  # 2MB限制
+                            self.frame_cache[camera_id] = jpeg_data
+                            self.cache_timestamps[camera_id] = message_data.get("timestamp", time.time())
+                            
+                            # 限制缓存大小，防止内存泄漏
+                            if len(self.frame_cache) > 10:
+                                oldest_camera = min(self.cache_timestamps, key=self.cache_timestamps.get)
+                                del self.frame_cache[oldest_camera]
+                                del self.cache_timestamps[oldest_camera]
 
                     elif topic_str.startswith("tracks."):
                         # 处理轨迹数据 -> 提取特征和关联
                         camera_id = topic_str.split(".", 1)[1]
-                        global_tracks = []
                         timestamp = message_data.get("timestamp", time.time())
-                        for track_dict in message_data.get("tracks", []):
-                            global_id = self._process_track(camera_id, track_dict, timestamp)
-                            if global_id is not None:
-                                global_tracks.append({
-                                    "local_track_id": track_dict["track_id"],
-                                    "global_id": global_id,
-                                    "bbox": track_dict["bbox"],
-                                    "confidence": track_dict.get("confidence", 0.0),
-                                    "timestamp": timestamp
-                                })
+                        tracks = message_data.get("tracks", [])
+                        
+                        # 限制单次处理的轨迹数量，防止过载
+                        if len(tracks) > 20:
+                            self.logger.warning(f"轨迹数量过多({len(tracks)})，截取前20个")
+                            tracks = tracks[:20]
+                        
+                        global_tracks = []
+                        for track_dict in tracks:
+                            try:
+                                global_id = self._process_track(camera_id, track_dict, timestamp)
+                                if global_id is not None:
+                                    global_tracks.append({
+                                        "local_track_id": track_dict["track_id"],
+                                        "global_id": global_id,
+                                        "bbox": track_dict["bbox"],
+                                        "confidence": track_dict.get("confidence", 0.0),
+                                        "timestamp": timestamp
+                                    })
+                            except Exception as e:
+                                self.logger.warning(f"处理轨迹失败: {e}")
+                                continue
                         
                         if global_tracks:
-                            self._publish_global_tracks(camera_id, global_tracks, timestamp)
+                            try:
+                                self._publish_global_tracks(camera_id, global_tracks, timestamp)
+                            except Exception as e:
+                                self.logger.warning(f"发布全局轨迹失败: {e}")
+
+                    processed_messages += 1
+                    consecutive_errors = 0  # 重置错误计数
+                    
+                    # 定期垃圾回收和状态清理
+                    current_time = time.time()
+                    if current_time - last_gc_time > 30.0:  # 每30秒
+                        import gc
+                        gc.collect()
+                        last_gc_time = current_time
+                        
+                        # 清理过期的全局轨迹
+                        self.global_tracker.cleanup_old_tracks(max_age=60.0)
+                        
+                        self.logger.info(f"内存清理完成，已处理{processed_messages}条消息")
 
             except zmq.Again:
                 continue
             except Exception as e:
-                self.logger.error(f"ReID处理异常: {e}")
-                time.sleep(0.1)
+                consecutive_errors += 1
+                self.logger.error(f"ReID处理异常 (连续错误: {consecutive_errors}): {e}")
+                
+                # 连续错误过多时进行更严格的恢复
+                if consecutive_errors >= 10:
+                    self.logger.error("连续错误过多，重置缓存和状态")
+                    self.frame_cache.clear()
+                    self.cache_timestamps.clear()
+                    consecutive_errors = 0
+                    
+                    import gc
+                    gc.collect()
+                    
+                    time.sleep(1.0)  # 更长的恢复时间
+                else:
+                    time.sleep(0.1)
     
     def _process_track(self, camera_id: str, track_dict: Dict[str, Any], timestamp: float) -> Optional[int]:
-        """处理单个轨迹"""
+        """处理单个轨迹 - 增强稳定性版本"""
         try:
+            # 验证输入数据
+            if not track_dict or "track_id" not in track_dict or "bbox" not in track_dict:
+                self.logger.warning("轨迹数据不完整，跳过")
+                return None
+                
             local_track_id = track_dict["track_id"]
-            bbox = tuple(track_dict["bbox"])
+            bbox = track_dict["bbox"]
             
-            # 获取轨迹中心位置
-            x1, y1, x2, y2 = bbox
+            # 验证bbox格式和合理性
+            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                self.logger.warning(f"bbox格式错误: {bbox}")
+                return None
+                
+            x1, y1, x2, y2 = map(float, bbox)
+            
+            # 验证bbox的合理性
+            if x2 <= x1 or y2 <= y1 or x1 < 0 or y1 < 0:
+                self.logger.warning(f"bbox不合理: ({x1}, {y1}, {x2}, {y2})")
+                return None
+                
+            # 检查bbox大小，过小的框可能导致特征提取问题
+            width, height = x2 - x1, y2 - y1
+            if width < 10 or height < 20:  # 最小人体框大小
+                self.logger.warning(f"bbox太小: {width}x{height}")
+                return None
+            
             position = ((x1 + x2) / 2, (y1 + y2) / 2)
             
-            # 提取特征
-            if camera_id in self.frame_cache:
-                jpeg_data = self.frame_cache[camera_id]
-                feature = self.feature_extractor.extract_from_jpeg(jpeg_data, bbox)
+            # 提取特征，增加重试机制
+            if camera_id not in self.frame_cache:
+                return None
                 
-                # 关联全局ID
+            jpeg_data = self.frame_cache[camera_id]
+            if not jpeg_data or len(jpeg_data) < 100:  # 验证JPEG数据
+                self.logger.warning(f"无效的JPEG数据: {len(jpeg_data) if jpeg_data else 0} bytes")
+                return None
+            
+            max_retries = 2
+            feature = None
+            
+            for attempt in range(max_retries):
+                try:
+                    feature = self.feature_extractor.extract_from_jpeg(jpeg_data, bbox)
+                    
+                    # 验证特征质量
+                    if feature is not None and len(feature) == 512 and not np.allclose(feature, 0):
+                        break
+                    else:
+                        self.logger.warning(f"特征提取质量不佳，尝试 {attempt + 1}/{max_retries}")
+                        if attempt < max_retries - 1:
+                            time.sleep(0.001)  # 短暂延迟
+                except Exception as e:
+                    self.logger.warning(f"特征提取失败，尝试 {attempt + 1}/{max_retries}: {e}")
+                    if attempt < max_retries - 1:
+                        time.sleep(0.001)
+            
+            if feature is None or np.allclose(feature, 0):
+                self.logger.warning("特征提取失败或特征无效")
+                return None
+            
+            # 关联全局ID，增加异常处理
+            try:
                 global_id = self.global_tracker.associate_track(
                     camera_id=camera_id,
                     local_track_id=local_track_id,
@@ -644,33 +783,71 @@ class ReIDService:
                     timestamp=timestamp,
                     faiss_index=self.faiss_index
                 )
-                
                 return global_id
-            
-            return None
+            except Exception as e:
+                self.logger.error(f"全局轨迹关联失败: {e}")
+                return None
             
         except Exception as e:
-            self.logger.error(f"轨迹处理失败: {e}")
+            self.logger.error(f"轨迹处理异常: {e}")
+            import traceback
+            traceback.print_exc()
             return None
     
     def _publish_global_tracks(self, camera_id: str, global_tracks: List[Dict[str, Any]], timestamp: float) -> None:
-        """发布全局轨迹"""
+        """发布全局轨迹 - 增强稳定性版本"""
         try:
+            # 验证输入数据
+            if not global_tracks:
+                return
+                
+            # 限制发布的轨迹数量，防止过大的消息
+            if len(global_tracks) > 50:
+                self.logger.warning(f"轨迹数量过多({len(global_tracks)})，截取前50个")
+                global_tracks = global_tracks[:50]
+            
             data = {
                 "camera_id": camera_id,
                 "timestamp": timestamp,
                 "global_tracks": global_tracks
             }
             
-            packed_data = msgpack.packb(data)
+            # 安全的消息打包
+            try:
+                packed_data = msgpack.packb(data, use_bin_type=True)
+                
+                # 检查消息大小
+                if len(packed_data) > 1024 * 1024:  # 1MB限制
+                    self.logger.warning(f"ReID消息过大({len(packed_data)} bytes)，跳过发送")
+                    return
+                    
+            except Exception as e:
+                self.logger.error(f"ReID消息打包失败: {e}")
+                return
             
+            # 发送消息，增加重试机制
             topic = f"reid.{camera_id}".encode()
-            self.zmq_publisher.send_multipart([topic, packed_data], zmq.NOBLOCK)
+            max_retries = 2
             
-        except zmq.Again:
-            self.logger.warning("ReID结果发送队列满")
+            for attempt in range(max_retries):
+                try:
+                    self.zmq_publisher.send_multipart([topic, packed_data], zmq.NOBLOCK)
+                    return  # 发送成功
+                except zmq.Again:
+                    if attempt == max_retries - 1:
+                        self.logger.warning("ReID结果发送队列满，跳过")
+                    else:
+                        time.sleep(0.001)  # 短暂重试
+                except Exception as e:
+                    if attempt == max_retries - 1:
+                        self.logger.error(f"发送ReID结果失败: {e}")
+                    else:
+                        time.sleep(0.001)
+            
         except Exception as e:
-            self.logger.error(f"发送ReID结果失败: {e}")
+            self.logger.error(f"ReID结果发布异常: {e}")
+            import traceback
+            traceback.print_exc()
     
     def _cleanup_loop(self) -> None:
         """清理循环"""
