@@ -46,83 +46,75 @@ class TorchReidExtractor:
     def _load_torchreid_model(self, model_name: str, model_path: Optional[str]):
         """使用torchreid加载OSNet模型"""
         
-        try:
-            import torchreid
+        import torchreid
+        
+        self.logger.info(f"创建{model_name}模型...")
+        
+        # 创建OSNet模型
+        model = torchreid.models.build_model(
+            name=model_name,
+            num_classes=1000,  # 临时类别数，后面会移除分类层
+            loss='softmax',
+            pretrained=False  # 我们手动加载权重
+        )
+        
+        # 默认权重路径
+        if model_path is None:
+            model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_imagenet.pth"
+        
+        # 加载权重
+        if os.path.exists(model_path):
+            self.logger.info(f"加载权重: {model_path}")
+            checkpoint = torch.load(model_path, map_location='cpu')
             
-            self.logger.info(f"创建{model_name}模型...")
-            
-            # 创建OSNet模型
-            model = torchreid.models.build_model(
-                name=model_name,
-                num_classes=1000,  # 临时类别数，后面会移除分类层
-                loss='softmax',
-                pretrained=False  # 我们手动加载权重
-            )
-            
-            # 默认权重路径
-            if model_path is None:
-                model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_imagenet.pth"
-            
-            # 加载权重
-            if os.path.exists(model_path):
-                self.logger.info(f"加载权重: {model_path}")
-                checkpoint = torch.load(model_path, map_location='cpu')
-                
-                # 处理不同的权重格式
-                if isinstance(checkpoint, dict):
-                    if 'state_dict' in checkpoint:
-                        state_dict = checkpoint['state_dict']
-                    elif 'model' in checkpoint:
-                        state_dict = checkpoint['model']
-                    else:
-                        state_dict = checkpoint
+            # 处理不同的权重格式
+            if isinstance(checkpoint, dict):
+                if 'state_dict' in checkpoint:
+                    state_dict = checkpoint['state_dict']
+                elif 'model' in checkpoint:
+                    state_dict = checkpoint['model']
                 else:
                     state_dict = checkpoint
-                
-                # 清理键名
-                new_state_dict = {}
-                for k, v in state_dict.items():
-                    if k.startswith('module.'):
-                        k = k[7:]
-                    new_state_dict[k] = v
-                
-                # 加载权重
-                missing_keys, unexpected_keys = model.load_state_dict(new_state_dict, strict=False)
-                
-                if missing_keys:
-                    self.logger.warning(f"缺失的键: {len(missing_keys)} 个")
-                if unexpected_keys:
-                    self.logger.warning(f"意外的键: {len(unexpected_keys)} 个")
-                
-                self.logger.info("权重加载完成")
             else:
-                self.logger.warning(f"权重文件不存在: {model_path}")
-                self.logger.info("使用随机初始化权重")
+                state_dict = checkpoint
             
-            # 移除分类层，只保留特征提取部分
-            if hasattr(model, 'classifier'):
-                # 获取特征维度
-                feature_dim = model.classifier.in_features
-                # 替换为恒等映射
-                model.classifier = torch.nn.Identity()
-                self.feature_dim = feature_dim
-            else:
-                self.feature_dim = 512  # 默认值
+            # 清理键名
+            new_state_dict = {}
+            for k, v in state_dict.items():
+                if k.startswith('module.'):
+                    k = k[7:]
+                new_state_dict[k] = v
             
-            self.logger.info(f"特征维度: {self.feature_dim}")
+            # 加载权重
+            missing_keys, unexpected_keys = model.load_state_dict(new_state_dict, strict=False)
             
-            # 移动到设备并确保评估模式
-            model = model.to(self.device)
-            model.eval()  # 关键：确保模型在评估模式
+            if missing_keys:
+                self.logger.warning(f"缺失的键: {len(missing_keys)} 个")
+            if unexpected_keys:
+                self.logger.warning(f"意外的键: {len(unexpected_keys)} 个")
             
-            return model
-            
-        except ImportError:
-            self.logger.error("需要安装torchreid: pip install torchreid")
-            return self._create_simple_model()
-        except Exception as e:
-            self.logger.error(f"加载torchreid模型失败: {e}")
-            return self._create_simple_model()
+            self.logger.info("权重加载完成")
+        else:
+            self.logger.warning(f"权重文件不存在: {model_path}")
+            self.logger.info("使用随机初始化权重")
+        
+        # 移除分类层，只保留特征提取部分
+        if hasattr(model, 'classifier'):
+            # 获取特征维度
+            feature_dim = model.classifier.in_features
+            # 替换为恒等映射
+            model.classifier = torch.nn.Identity()
+            self.feature_dim = feature_dim
+        else:
+            self.feature_dim = 512  # 默认值
+        
+        self.logger.info(f"特征维度: {self.feature_dim}")
+        
+        # 移动到设备并确保评估模式
+        model = model.to(self.device)
+        model.eval()  # 关键：确保模型在评估模式
+        
+        return model
     
     def _create_simple_model(self):
         """创建简单的备用模型"""

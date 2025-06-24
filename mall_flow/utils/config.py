@@ -32,6 +32,9 @@ def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
         "api_port": int(os.getenv("API_PORT", "8000")),
         "dashboard_port": int(os.getenv("DASHBOARD_PORT", "3000")),
         
+        # 算法参数
+        "yolo_confidence": float(os.getenv("YOLO_CONFIDENCE", "0.4")),
+        
         # ReID配置
         "reid_threshold": float(os.getenv("REID_THRESHOLD", "0.55")),
         "reid_max_distance": float(os.getenv("REID_MAX_DISTANCE", "5.0")),
@@ -78,12 +81,12 @@ class ConfigManager:
     def camera_config(self) -> Dict[str, Any]:
         """获取摄像头配置"""
         if self._camera_config is None:
-            # 优先使用增强版配置
-            enhanced_config_path = self.config_dir / "cameras_enhanced.yaml"
-            if enhanced_config_path.exists():
-                self._camera_config = load_config(str(enhanced_config_path))
-            else:
-                self._camera_config = load_config(str(self.config_dir / "cams.yaml"))
+            # 强制只使用增强版配置，移除对cams.yaml的兼容
+            config_path = self.config_dir / "cameras_enhanced.yaml"
+            if not config_path.exists():
+                self.logger.error(f"核心配置文件 'cameras_enhanced.yaml' 不存在于 {self.config_dir}！")
+                return {"cameras": {}} # 返回一个空的有效结构
+            self._camera_config = load_config(str(config_path))
         return self._camera_config
     
     @property
@@ -106,6 +109,11 @@ class ConfigManager:
             self._fusion_config = camera_config.get("fusion", {})
         return self._fusion_config
     
+    def get_yolo_model(self) -> str:
+        """获取YOLO模型名称"""
+        # 尝试从主摄像头配置文件中获取
+        return self.camera_config.get("yolo_model", "yolov8n.pt")
+
     def reload(self) -> None:
         """重新加载配置"""
         self._env_config = None
@@ -124,6 +132,10 @@ class ConfigManager:
             raise ValueError(f"摄像头 {camera_name} 不存在")
         return cameras[camera_name]
     
+    def get_cameras_config(self) -> Dict[str, Any]:
+        """获取所有摄像头的配置字典"""
+        return self.camera_config.get("cameras", {})
+
     def get_floor_layout(self) -> Dict[str, Any]:
         """获取楼层布局配置"""
         # 优先从专门的布局配置文件获取

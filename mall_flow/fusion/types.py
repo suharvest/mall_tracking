@@ -11,6 +11,7 @@ class CameraObservation:
     """单摄像头观测数据"""
     camera_id: str
     local_track_id: int
+    global_id: int # From ReID Service
     bbox: Tuple[float, float, float, float]  # x1, y1, x2, y2
     image_point: Tuple[float, float]  # 接地点像素坐标
     world_position: np.ndarray  # 世界坐标 [x, y]

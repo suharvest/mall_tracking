@@ -1,68 +1,76 @@
 # Mall Flow - 多摄像头人员追踪系统
 
-基于多摄像头的实时人员追踪系统，集成YOLOv8目标检测、ByteTrack多目标追踪、多摄像头融合等技术，实现商场等场景的智能人流分析。
+基于多摄像头的实时人员追踪系统，集成YOLOv8目标检测、ByteTrack多目标追踪、OSNet特征提取、多摄像头融合等技术，实现商场等场景的智能人流分析。
 
 ## ✅ 系统状态
 
 **核心功能已完成:**
 - ✅ **多路视频流采集** - 支持RTSP/本地视频，自动重连
 - ✅ **实时目标检测** - YOLOv8n + ByteTrack集成追踪
-- ✅ **多摄像头融合** - 空间关联 + 位置融合 + 时空约束
-- ✅ **实时Web可视化** - 视频流 + 检测框 + 统计信息
+- ✅ **跨镜头外观重识别 (Re-ID)** - OSNet特征提取 + Faiss索引，实现跨摄像头人员关联
+- ✅ **多摄像头融合** - Re-ID优先 + 空间关联 + 卡尔曼滤波平滑
+- ✅ **实时Web可视化** - 视频流 + 检测框 + 融合轨迹
 - ✅ **ZMQ通信架构** - 稳定的代理模式消息队列
 - ✅ **坐标变换系统** - 单应性矩阵投影到世界坐标
 
 **待扩展功能:**
-- 🔄 **外观重识别** - CNN特征 + Faiss索引优化
-- 🔄 **轨迹分析** - 热图生成，驻留检测
-- 🔄 **性能优化** - 更高帧率处理能力
+- 🔄 **轨迹分析** - 热图生成，驻留检测，行为分析
+- 🔄 **性能优化** - 更高帧率处理能力，模型剪枝与量化
 
 ## 🎯 项目特性
 
 - **多摄像头融合**: 支持多路RTSP/本地视频流同时处理
 - **实时人员检测与追踪**: 基于YOLOv8n的高效目标检测，并集成了ByteTrack算法实现稳定的单摄像头多目标追踪
-- **Web API与可视化**: FastAPI提供高效的WebSocket实时数据接口，用于视频流和检测结果的实时展示
-- **（规划中）跨镜头重识别 (Re-ID)**: 计划使用CNN + Faiss HNSW实现跨摄像头人员关联
-- **（规划中）坐标系统一**: 计划通过单应矩阵将各摄像头坐标投影到统一楼层坐标系
+- **跨镜头重识别 (Re-ID)**: 使用轻量级CNN + Faiss HNSW实现高效、准确的跨摄像头人员关联
+- **统一坐标系**: 通过单应矩阵将各摄像头坐标投影到统一楼层坐标系，实现"上帝视角"
+- **Web API与可视化**: FastAPI提供高效的WebSocket实时数据接口，用于视频流和融合轨迹的实时展示
 - **高性能架构**: 基于ZMQ代理的稳定消息队列 + DuckDB存储
 
 ## 🏗️ 系统架构
 
-系统采用基于ZMQ代理的微服务架构，各个模块解耦，独立运行，通过消息队列通信。
+系统采用基于ZMQ代理的微服务架构，各个模块解耦，独立运行，通过消息队列通信。数据处理遵循一个清晰的流水线：**采集 -> 检测 -> 重识别 -> 投影 -> 融合 -> 可视化**。
 
 ```mermaid
 graph TD
-    subgraph "Producers"
-        Ingest(Ingest)
-        Detect(Detect/Track)
-        ReID(ReID - 规划中)
-        Project(Project - 规划中)
+    subgraph "Input"
+        Ingest(cam_ingest.py)
     end
-
-    subgraph "ZMQ Proxy"
+    
+    subgraph "Processing Pipeline"
+        Detect(detect/yolo.py)
+        ReID(reid/service.py)
+        Project(calib/project.py)
+        Fusion(fusion/service.py)
+    end
+    
+    subgraph "Communication"
         Proxy(ZMQ Proxy)
     end
-
-    subgraph "Consumers"
-        Detect_C(Detect/Track)
-        ReID_C(ReID - 规划中)
-        Project_C(Project - 规划中)
-        API_C(API Gateway)
+    
+    subgraph "Output"
+        API(api/main.py)
+        Frontend(Web UI)
     end
 
-    Ingest --> Proxy
-    Detect --> Proxy
-    ReID --> Proxy
-    Project --> Proxy
+    Ingest -- "frames.<cam>" --> Proxy
+    Proxy -- "frames.<cam>" --> Detect
+    Proxy -- "frames.<cam>" --> ReID
 
-    Proxy --> Detect_C
-    Proxy --> ReID_C
-    Proxy --> Project_C
-    Proxy --> API_C
+    Detect -- "tracks.<cam>" --> Proxy
+    Proxy -- "tracks.<cam>" --> ReID
 
-    API_C --> Dashboard
+    ReID -- "reid.<cam>" --> Proxy
+    Proxy -- "reid.<cam>" --> Project
+    
+    Project -- "projection.<cam>" --> Proxy
+    Proxy -- "projection.<cam>" --> Fusion
+
+    Fusion -- "fusion.global_tracks" --> Proxy
+    Proxy -- "fusion.global_tracks>" --> API
+    
+    API -- WebSocket --> Frontend
 ```
-*详细架构请参考 `docs/ZMQ_ARCHITECTURE.md`*
+*详细数据流请参考 `TRAJECTORY_PIPELINE.md`*
 
 ## 🛠️ 技术选型讨论：ZMQ vs. GStreamer
 
@@ -242,53 +250,15 @@ python -m mall_flow.api.main
 mall_tracking/
 ├── mall_flow/                    # 核心模块
 │   ├── ingest/                   # 数据采集
-│   │   └── cam_ingest.py        # 多摄像头数据采集
 │   ├── detect/                   # 目标检测与追踪
-│   │   └── yolo.py              # YOLOv8 + ByteTrack集成
+│   ├── reid/                     # ⭐ 重识别服务 (核心)
+│   ├── calib/                    # ⭐ 坐标变换
 │   ├── fusion/                   # ⭐ 多摄像头融合系统
-│   │   ├── core.py              # 融合核心逻辑
-│   │   ├── spatial.py           # 空间关联算法
-│   │   ├── position.py          # 位置融合算法
-│   │   ├── constraints.py       # 时空约束验证
-│   │   ├── tracks.py            # 全局轨迹管理
-│   │   ├── service.py           # 融合服务
-│   │   └── types.py             # 数据类型定义
-│   ├── reid/                     # 重识别服务
-│   │   └── service.py           # CNN特征 + Faiss索引
-│   ├── calib/                    # 坐标变换
-│   │   └── project.py           # 单应性矩阵投影
 │   ├── api/                      # Web API与前端
-│   │   ├── main.py              # FastAPI服务器
-│   │   └── static/              # 前端资源
 │   ├── comm/                     # ZMQ通信
-│   │   └── zmq_proxy.py         # 中央代理服务
 │   └── utils/                    # 工具模块
-│       ├── logger.py            # 日志系统
-│       └── zmq_utils.py         # ZMQ连接工具
 ├── configs/                      # 配置文件
-│   ├── cameras_enhanced.yaml   # 摄像头详细配置
-│   ├── floor_layout.yaml       # 楼层布局与重叠区域
-│   ├── system.env              # 系统环境变量
-│   └── homography/             # 单应性变换矩阵
-├── tests/                        # 测试目录
-│   ├── unit/                    # 单元测试
-│   │   └── test_fusion.py      # 融合模块测试
-│   ├── integration/             # 集成测试
-│   │   └── test_core_pipeline.py
-│   └── performance/             # 性能测试
-├── debug/                        # 调试脚本与日志
-│   ├── debug_spatial_association.py
-│   └── *.log                   # 调试日志文件
-├── logs/                         # 系统日志(按日期归档)
-│   └── YYYY-MM-DD/
-├── scripts/                      # 启动与工具脚本
-│   ├── start_fusion.py         # 单独启动融合服务
-│   └── benchmark.py            # 性能基准测试
-├── data/                         # 数据目录
-│   └── mall.duckdb            # 轨迹数据库
-├── assets/                       # 静态资源
-├── docs/                         # 文档
-├── run_all.py                   # ⭐ 完整系统启动脚本
+├── run_all.py                    # ⭐ 完整系统启动脚本
 ├── watchdog.py                  # 生产环境监控启动
 ├── PROJECT_MEMORY.md            # ⭐ 项目记忆文档
 └── pyproject.toml               # 项目配置
@@ -297,62 +267,34 @@ mall_tracking/
 ## 🔧 模块详解
 
 ### 数据摄取 (mall_flow/ingest/cam_ingest.py)
-- 支持RTSP/HTTP视频流和本地视频文件
-- 自动重连机制和错误恢复
-- 帧率控制和ROI裁剪
-- ZMQ消息发布，JPEG编码压缩
-- 循环播放支持（测试用）
-
-**启动**: `python -m mall_flow.ingest.cam_ingest`
+- **职责**: 从视频文件或RTSP流中读取帧。
+- **发布**: `frames.<camera_id>` (JPEG图像)
 
 ### 目标检测 (mall_flow/detect/yolo.py)
-- YOLOv8n模型（轻量化，约6MB）
-- MPS/CUDA/CPU加速推理
-- 置信度和NMS过滤
-- 只检测人员（class_id=0）
-- 完善的消息处理和错误恢复
-- 集成了ByteTrack算法，实现单摄像头内的稳定追踪
-
-**启动**: `python -m mall_flow.detect.yolo`
-
-### 目标追踪 (mall_flow/track/bytetrack.py)
-- **注意**: 此独立模块已废弃，其功能已合并到 `mall_flow/detect/yolo.py` 中。
+- **职责**: 使用YOLOv8+ByteTrack进行单摄像头内的目标检测与追踪。
+- **订阅**: `frames.<camera_id>`
+- **发布**: `tracks.<camera_id>` (检测框和本地track_id)
 
 ### 重识别服务 (mall_flow/reid/service.py)
-- **状态**: 规划中
-- 简化的CNN特征提取网络（512维）
-- Faiss HNSW索引加速检索
-- 全局ID关联算法
-- 空间-时间约束过滤
-- 特征缓存和索引管理
-
-**启动**: `python -m mall_flow.reid.service`
+- **职责**: 为每个检测到的人员分配一个全局唯一ID。
+- **技术**: 使用CNN模型提取外观特征，并通过Faiss索引进行快速比对。
+- **订阅**: `frames.<camera_id>`, `tracks.<camera_id>`
+- **发布**: `reid.<camera_id>` (在检测结果中加入了`global_id`)
 
 ### 坐标投影 (mall_flow/calib/project.py)
-- **状态**: 规划中
-- 单应矩阵变换实现
-- 像素坐标→世界坐标
-- 多摄像头统一坐标系
-- 标定文件管理
+- **职责**: 将像素坐标通过单应矩阵变换为世界坐标。
+- **订阅**: `reid.<camera_id>`
+- **发布**: `projection.<camera_id>` (带有世界坐标的追踪信息)
 
-### 数据分析 (mall_flow/analytics/core.py)
-- **状态**: 规划中
-- KDE密度热图生成
-- 驻留事件检测
-- 轨迹聚类分析
-- 实时指标计算
-- DuckDB数据存储
-
-**启动**: `python -m mall_flow.analytics.core`
+### 数据融合 (mall_flow/fusion/service.py)
+- **职责**: 融合所有摄像头的投影信息，生成平滑、连续的全局轨迹。
+- **技术**: Re-ID优先的关联策略 + 卡尔曼滤波平滑。
+- **订阅**: `projection.<camera_id>`
+- **发布**: `fusion.global_tracks` (最终的全局轨迹)
 
 ### API网关 (mall_flow/api/main.py)
-- FastAPI RESTful接口
-- WebSocket实时数据推送
-- 历史数据查询
-- 健康检查和监控
-- CORS跨域支持
-
-**启动**: `python -m mall_flow.api.main`
+- **职责**: 订阅最终结果，并通过WebSocket推送给前端。
+- **订阅**: `fusion.global_tracks`
 
 ## 🧪 测试与验证
 
@@ -514,17 +456,29 @@ export REMOTE_TORCH_DEVICE=cpu
 ```
 
 **4. ZMQ连接问题**
-```bash
-# 检查端口占用
-lsof -i :8000
+- **症状**: 服务启动但没有数据流，或者模块在连接时挂起。
+- **排查**:
+  - 确保ZMQ代理 (`zmq_proxy.py`) 是第一个启动的模块。
+  - 使用 `debug/debug_zmq.py` 脚本监听消息总线，确认数据是否正在发布。
+  - 检查消费者和生产者之间的消息结构是否匹配。特别注意，当使用代理时，消费者需要能处理由代理自动添加的额外消息部分（订阅主题帧）。
+  - 清理旧的IPC文件: `rm /tmp/mall_*.zmq`
 
-# 清理IPC文件
-rm /tmp/mall.zmq*
+**5. 模块崩溃或数据处理异常**
+- **症状**: 某个服务在处理特定消息时崩溃。
+- **排查**:
+  - 检查该模块的日志文件 (`logs/<module_name>.log`) 中是否有 `msgpack` 或 `pickle` 的序列化错误 (例如 `TypeError`)。这通常发生在尝试序列化 `numpy` 等特殊数据类型时，需要确保在发送前将其转换为标准的Python类型（如 `float`, `list`）。
+  - 对于处理多路并发输入的模块（如 `cam_ingest`），检查是否存在线程安全问题，例如多个线程并发访问同一个网络套接字或共享资源而没有加锁。
 
-# 重启模块
-```
+**6. 前端Web界面问题**
+- **症状**: 页面加载了，但视频流是静态的、没有跟踪框、或者地图轨迹不更新。
+- **排查**:
+  - **必须**打开浏览器的开发者工具（通常按F12）。
+  - **检查Console（控制台）**: 查看是否存在JavaScript错误。例如，"JSON parsing error"可能意味着后端发送了非JSON格式的数据（如原始图片），而前端却尝试按JSON解析。
+  - **检查Network（网络）**:
+    - 查看对 `api/cameras/...` 的请求是否成功返回图片数据。
+    - 检查 `ws` (WebSocket) 连接是否建立，以及是否有数据流进入。确认收到的数据格式是否与前端JS代码期望的一致。
 
-**5. 内存不足**
+**7. 内存不足**
 ```bash
 # 降低并发处理数
 # 在代码中调整queue_size参数
@@ -535,7 +489,7 @@ rm /tmp/mall.zmq*
 
 ### 日志分析
 
-日志文件位置: `logs/YYYY-MM-DD/mall_flow.log`
+日志文件位置: `logs/` 目录下，按模块和日期分子目录和文件。
 
 关键日志模式:
 - `fps`: 实时帧率
@@ -670,64 +624,63 @@ docker run -d --name mall-flow mall-flow:latest
 
 ### ZMQ消息格式
 
-系统通过ZMQ代理传递多个主题的消息。`detect`模块现在发布包含追踪信息的结果。
+系统通过ZMQ代理传递多个主题的消息。
 
 ```python
-# 检测与追踪消息 (topic: "tracks.<camera_id>")
+# 1. 检测消息 (topic: "tracks.<camera_id>")
+# detect -> reid
 {
   "camera_id": "north_gate",
   "timestamp": 1677676800.123,
-  "frame_number": 123,
-  "detections": [
+  "tracks": [
     {
       "bbox": [x1, y1, x2, y2],
       "confidence": 0.9,
-      "class_id": 0,
       "track_id": 1 # 本地追踪ID
-    }
-  ],
-  "inference_time_ms": 45.5,
-  "width": 1920,
-  "height": 1080
-}
-
-# 最终坐标消息 (topic: "coordinates.all") - 规划中
-{
-  "timestamp": 1677676801.500,
-  "positions": [
-    {
-      "global_id": 101,          # 全局唯一ID
-      "x": 28.5,                 # 世界坐标X (米)
-      "y": 8.2,                  # 世界坐标Y (米)
-      "camera_id": "north_gate",
-      "timestamp": 1677676800.123,
-      "confidence": 0.85
-    },
-    {
-      "global_id": 102,
-      "x": 50.1,
-      "y": 22.4,
-      "camera_id": "east_aisle",
-      # ...
     }
   ]
 }
 
-# 前端实时帧数据 (通过WebSocket广播)
+# 2. 重识别消息 (topic: "reid.<camera_id>")
+# reid -> project
 {
-    "type": "frame_update",
-    "data": {
-        "camera_id": "north_gate",
-        "timestamp": 1677676800.123,
-        "frame": "base64_encoded_jpeg_string",
-        "tracks": [
-            {
-                "track_id": 1, # 本地ID
-                "bbox": [x1, y1, x2, y2],
-                "confidence": 0.9
-            }
-        ]
-    }
+    "camera_id": "north_gate",
+    "timestamp": 1677676800.2,
+    "global_tracks": [
+        {
+            "local_track_id": 1,
+            "global_id": 101, # ⭐ 分配了全局ID
+            "bbox": [x1, y1, x2, y2],
+            "confidence": 0.9,
+            "timestamp": 1677676800.123
+        }
+    ]
+}
+
+# 3. 投影消息 (topic: "projection.<camera_id>")
+# project -> fusion
+{
+    "timestamp": 1677676800.3,
+    "camera_id": "north_gate",
+    "projections": [
+        {
+            "local_track_id": 1,
+            "global_id": 101,
+            "bbox": [x1, y1, x2, y2],
+            "world_position": [28.5, 8.2], # ⭐ 增加了世界坐标
+            "confidence": 0.9,
+            "timestamp": 1677676800.123
+        }
+    ]
+}
+
+# 4. 最终融合轨迹 (topic: "fusion.global_tracks")
+# fusion -> api
+{
+  "timestamp": 1677676801.500,
+  "global_tracks": [
+      # ... 包含完整轨迹点和状态的最终数据 ...
+  ]
 }
 ```
 

@@ -239,12 +239,18 @@ class MallFlowApp {
     }
     
     handleWebSocketMessage(message) {
+        // Log all incoming messages for debugging
+        console.log(`[WebSocket] Received message of type: ${message.type}`);
+
         switch (message.type) {
             case 'analytics_update':
                 this.updateAnalyticsData(message.data);
                 break;
             case 'world_trajectory_update':
                 this.updateWorldTrajectories(message.data);
+                break;
+            case 'local_tracks_update':
+                this.updateLocalTracks(message.data);
                 break;
             case 'pong':
                 // 收到pong响应，取消超时定时器
@@ -386,91 +392,57 @@ class MallFlowApp {
     }
     
     drawVideoOverlays() {
-        Object.entries(this.videoCanvases).forEach(([cameraId, videoData]) => {
-            const { overlayCanvas, overlayCtx, tracks, sourceWidth, sourceHeight } = videoData;
+        // Log to confirm this function is being called
+        console.log('[drawVideoOverlays] Drawing overlays...');
+
+        Object.entries(this.videoCanvases).forEach(([cameraId, canvasData]) => {
+            const { overlayCtx, overlayCanvas, tracks, sourceWidth, sourceHeight } = canvasData;
+            
             overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
-            if (!tracks || !sourceWidth || !sourceHeight) return;
-            
-            // 调试信息 - 更详细
-            if (tracks.length > 0) {
-                console.log(`🎯 绘制检测框 [${cameraId}]: ${tracks.length} 个轨迹`);
-                console.log(`   - Canvas: ${overlayCanvas.width}x${overlayCanvas.height}`);
-                console.log(`   - Source: ${sourceWidth}x${sourceHeight}`);
-                console.log(`   - 第一个轨迹bbox: [${tracks[0].bbox?.join(', ') || 'undefined'}]`);
-                console.log(`   - 第一个轨迹类型:`, typeof tracks[0], tracks[0]);
+            if (!tracks || tracks.length === 0 || !sourceWidth || !sourceHeight) {
+                return;
             }
 
-            overlayCtx.strokeStyle = '#00ff00';
-            overlayCtx.lineWidth = 3; // 加粗线条，更容易看到
-            overlayCtx.font = '16px Arial'; // 加大字体
-            overlayCtx.fillStyle = '#00ff00';
+            // Log data for the first camera with tracks for debugging
+            if (cameraId === 'PC' && tracks.length > 0) {
+                 console.log(`[drawVideoOverlays] Drawing for ${cameraId}:`, { tracks, sourceWidth, sourceHeight });
+            }
 
-            // 绘制所有有效的轨迹
-            tracks.forEach((track, index) => {
-                // 处理不同的bbox格式，有些可能是 [x, y, w, h] 格式
-                let bbox = track.bbox;
-                if (!bbox && track.xyxy) {
-                    bbox = track.xyxy; // 尝试使用xyxy格式
-                }
+            const scaleX = overlayCanvas.width / sourceWidth;
+            const scaleY = overlayCanvas.height / sourceHeight;
+
+            tracks.forEach(track => {
+                const { bbox, local_track_id, global_id } = track;
+                if (!bbox) return;
+
+                const [x1, y1, x2, y2] = bbox;
+
+                // Scale bounding box
+                const scaledX = x1 * scaleX;
+                const scaledY = y1 * scaleY;
+                const scaledWidth = (x2 - x1) * scaleX;
+                const scaledHeight = (y2 - y1) * scaleY;
                 
-                if (bbox && Array.isArray(bbox) && bbox.length === 4) {
-                    let [x1, y1, x2, y2] = bbox;
-                    
-                    // 检查是否是xywh格式（第三、四个值相对较小）
-                    if (x2 < x1 || y2 < y1) {
-                        // 可能是xywh格式，转换为xyxy
-                        [x1, y1, x2, y2] = [x1, y1, x1 + x2, y1 + y2];
-                    }
-                    
-                    const w = x2 - x1;
-                    const h = y2 - y1;
-                    
-                    // 验证bbox有效性
-                    if (w <= 0 || h <= 0 || x1 < 0 || y1 < 0) {
-                        console.warn(`⚠️ 无效bbox [${cameraId}][${index}]: [${track.bbox.join(', ')}] -> [${x1}, ${y1}, ${x2}, ${y2}]`);
-                        return;
-                    }
-                    
-                    // 使用从API获取的实际帧尺寸进行缩放
-                    const scaleX = overlayCanvas.width / sourceWidth;
-                    const scaleY = overlayCanvas.height / sourceHeight;
-                    
-                    const canvasX = x1 * scaleX;
-                    const canvasY = y1 * scaleY;
-                    const canvasW = w * scaleX;
-                    const canvasH = h * scaleY;
-                    
-                    // 调试：打印缩放后的坐标
-                    if (index === 0) {
-                        console.log(`   - 缩放比例: ${scaleX.toFixed(2)}x, ${scaleY.toFixed(2)}y`);
-                        console.log(`   - 原始bbox: [${x1}, ${y1}, ${x2}, ${y2}]`);
-                        console.log(`   - Canvas坐标: [${canvasX.toFixed(1)}, ${canvasY.toFixed(1)}, ${canvasW.toFixed(1)}, ${canvasH.toFixed(1)}]`);
-                    }
-                    
-                    // 绘制检测框
-                    overlayCtx.strokeRect(canvasX, canvasY, canvasW, canvasH);
-                    
-                    // 绘制标签，带背景
-                    const label = `ID: ${track.global_id || track.track_id} (${(track.confidence || 0).toFixed(2)})`;
-                    const labelY = Math.max(canvasY - 5, 20); // 确保标签不超出画布顶部
-                    
-                    // 绘制文字背景
-                    const textMetrics = overlayCtx.measureText(label);
-                    overlayCtx.fillStyle = 'rgba(0, 255, 0, 0.8)';
-                    overlayCtx.fillRect(canvasX - 2, labelY - 18, textMetrics.width + 4, 20);
-                    
-                    // 绘制文字
-                    overlayCtx.fillStyle = '#000000';
-                    overlayCtx.fillText(label, canvasX, labelY);
-                } else {
-                    console.warn(`⚠️ 缺少或无效bbox [${cameraId}][${index}]:`, track);
-                }
+                // Draw bounding box
+                const color = this.getTrajectoryColor(global_id || local_track_id);
+                overlayCtx.strokeStyle = color;
+                overlayCtx.lineWidth = 2;
+                overlayCtx.strokeRect(scaledX, scaledY, scaledWidth, scaledHeight);
+                
+                // Draw ID text
+                overlayCtx.fillStyle = color;
+                overlayCtx.font = '14px Arial';
+                const id_text = global_id ? `G:${global_id}` : `L:${local_track_id}`;
+                overlayCtx.fillText(id_text, scaledX, scaledY - 5);
             });
         });
     }
     
     updateHotspots(hotspots) {
+        // 更新热力图数据
+        this.latestHotspots = hotspots;
+        
         const container = document.getElementById('hotspots-list');
         container.innerHTML = '';
         
@@ -658,79 +630,48 @@ class MallFlowApp {
             // 使用更长的间隔来减少服务器负载
             setTimeout(updateVideos, this.frameUpdateInterval);
         };
+
+        // 开始视频循环
         updateVideos();
     }
     
     async fetchCameraFrame(cameraId) {
-        // 限制每个摄像头的更新频率
-        const now = Date.now();
-        const lastUpdate = this.lastFrameUpdate[cameraId] || 0;
-        if (now - lastUpdate < this.frameUpdateInterval) {
-            return; // 跳过太频繁的更新
-        }
-        this.lastFrameUpdate[cameraId] = now;
-        
         try {
-            // 使用兼容性更好的超时控制
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 3000); // 3秒超时
-            
-            const response = await fetch(`/api/cameras/${cameraId}/frame`, {
-                signal: controller.signal
-            });
-            
-            clearTimeout(timeoutId);
-            if (!response.ok) return;
+            const response = await fetch(`/api/cameras/${cameraId}/frame`);
 
-            const data = await response.json();
-            
-            if (data.frame) {
-                this.updateVideoFrame(cameraId, data.frame);
-            }
-            
-            const videoData = this.videoCanvases[cameraId];
-            if (videoData) {
-                // 添加时间戳验证和调试信息
-                const currentTime = Date.now() / 1000; // 转换为秒
-                const frameTime = data.timestamp || 0;
-                const timeDiff = Math.abs(currentTime - frameTime);
-                
-                // 如果数据太旧（超过10秒），则清空轨迹
-                if (timeDiff > 10) {
-                    console.warn(`⚠️ 摄像头 ${cameraId} 数据过期: ${timeDiff.toFixed(1)}s ago`);
-                    videoData.tracks = [];
-                } else {
-                    // 更新轨迹数据，包含bbox
-                    videoData.tracks = data.tracks ? data.tracks.map(t => ({ ...t, camera_id: cameraId })) : [];
-                    
-                    // 调试信息：如果有检测框，记录数量和同步状态
-                    if (data.tracks && data.tracks.length > 0) {
-                        console.log(`📦 摄像头 ${cameraId}: ${data.tracks.length} 个检测框, 同步状态: ${data.sync_status}, 延迟: ${timeDiff.toFixed(1)}s`);
-                        
-                        // 输出第一个轨迹的详细信息用于调试
-                        const firstTrack = data.tracks[0];
-                        console.log(`   第一个轨迹详情:`, {
-                            track_id: firstTrack.track_id,
-                            global_id: firstTrack.global_id,
-                            bbox: firstTrack.bbox,
-                            confidence: firstTrack.confidence,
-                            timestamp: firstTrack.timestamp
-                        });
-                    }
+            if (!response.ok) {
+                // 如果获取失败，显示黑色方块
+                const canvasData = this.videoCanvases[cameraId];
+                if (canvasData) {
+                    canvasData.videoCtx.fillStyle = 'black';
+                    canvasData.videoCtx.fillRect(0, 0, canvasData.videoCanvas.width, canvasData.videoCanvas.height);
                 }
+                console.error(`❌ 获取摄像头 ${cameraId} 帧失败: ${response.status}`);
+                return;
+            }
 
-                // 存储原始帧尺寸用于缩放
-                if (data.width && data.height) {
-                    videoData.sourceWidth = data.width;
-                    videoData.sourceHeight = data.height;
+            // --- 关键修复：处理原始图像数据 ---
+            const blob = await response.blob();
+            const imageUrl = URL.createObjectURL(blob);
+
+            const img = new Image();
+            img.onload = () => {
+                const canvasData = this.videoCanvases[cameraId];
+                if (canvasData) {
+                    const { videoCanvas, videoCtx } = canvasData;
+                    videoCtx.drawImage(img, 0, 0, videoCanvas.width, videoCanvas.height);
                 }
-            }
+                // 释放内存
+                URL.revokeObjectURL(imageUrl);
+            };
+            img.onerror = () => {
+                console.error(`❌ 渲染摄像头 ${cameraId} 帧失败`);
+                URL.revokeObjectURL(imageUrl);
+            };
+            img.src = imageUrl;
+
         } catch (error) {
-            if (error.name === 'AbortError') {
-                console.warn(`⏰ 摄像头 ${cameraId} 请求超时`);
-            } else {
-                console.error(`❌ 获取摄像头 ${cameraId} 帧失败:`, error.message);
-            }
+            console.error(`❌ 获取摄像头 ${cameraId} 帧时发生网络错误:`, error);
         }
     }
 
@@ -1261,6 +1202,23 @@ class MallFlowApp {
             `;
         } catch (error) {
             console.error('❌ 更新系统统计失败:', error);
+        }
+    }
+
+    updateLocalTracks(data) {
+        // Log the received track data for debugging
+        console.log('[updateLocalTracks] Received data:', data);
+
+        const cameraId = data.camera_id;
+        const videoData = this.videoCanvases[cameraId];
+        if (videoData) {
+            // 存储原始帧尺寸用于缩放
+            if (data.frame_width && data.frame_height) {
+                videoData.sourceWidth = data.frame_width;
+                videoData.sourceHeight = data.frame_height;
+            }
+            // 更新轨迹数据，包含bbox
+            videoData.tracks = data.tracks || [];
         }
     }
 }

@@ -9,8 +9,7 @@ from datetime import datetime, timedelta
 import zmq
 import msgpack
 import duckdb
-from fastapi import FastAPI
-from fastapi import WebSocket, WebSocketDisconnect, HTTPException, Query, Request
+from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -164,7 +163,7 @@ class APIGateway:
         self.zmq_context = zmq.Context()
         
         # 订阅所有主题
-        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["frames.", "tracks.", "coordinates.all"])
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["frames.", "tracks.", "reid.", "projection.", "fusion.global_tracks"])
         
         # 最新数据缓存
         self.latest_analytics: Optional[Dict[str, Any]] = None
@@ -238,83 +237,82 @@ class APIGateway:
             self.logger.info("数据库只读连接已建立")
         except Exception as e:
             self.logger.error(f"数据库连接失败: {e}")
-            # 如果只读连接失败，尝试创建临时连接
-            try:
-                # 创建新的临时数据库路径
-                import tempfile
-                temp_db = tempfile.mktemp(suffix='.duckdb')
-                self.db_conn = duckdb.connect(temp_db)
-                self.logger.warning(f"使用临时数据库: {temp_db}")
-            except Exception as e2:
-                self.logger.error(f"临时数据库创建失败: {e2}")
-                self.db_conn = None
+            self.db_conn = None
     
     def _data_loop(self) -> None:
-        """数据接收循环 - 运行在独立线程中"""
-        self.logger.info("API网关数据接收循环已启动")
+        """数据接收和处理循环（在独立线程中运行）"""
+        self.logger.info("启动数据处理循环...")
+        poller = zmq.Poller()
+        poller.register(self.zmq_subscriber, zmq.POLLIN)
         
         while self.running:
             try:
-                if self.zmq_subscriber.poll(timeout=100):
-                    topic, payload = self.zmq_subscriber.recv_multipart()
-                    topic_str = topic.decode()
-                    
-                    try:
-                        data = msgpack.unpackb(payload, raw=False, strict_map_key=False)
-                    except (msgpack.UnpackException, ValueError) as e:
-                        self.logger.warning(f"无法解析来自 {topic_str} 的MsgPack数据: {e}")
+                # 使用 poller 等待消息，避免阻塞
+                sockets = dict(poller.poll(timeout=100))
+                if self.zmq_subscriber in sockets:
+                    # 使用 recv_multipart() 接收消息
+                    message = self.zmq_subscriber.recv_multipart()
+                    if len(message) < 2:
+                        self.logger.warning(f"接收到格式不正确的消息，部分数量少于2: {len(message)}")
                         continue
 
+                    # 只取最后两部分，以兼容可能由代理增加的帧
+                    topic_bytes, packed_data = message[-2:]
+                    topic = topic_bytes.decode('utf-8')
+
                     self.total_messages_received += 1
-                    self.latest_update_time = time.time()
                     
-                    if topic_str.startswith("frames."):
-                        cam_id = topic_str.split('.')[1]
-                        # 优化：存储原始JPEG数据，延迟Base64编码到请求时
-                        if "jpeg_data" in data:
-                            frame_data = {
-                                "timestamp": data.get("timestamp", time.time()),
-                                "jpeg_data": data["jpeg_data"],  # 保存原始bytes
-                                "width": data.get("width", 0),
-                                "height": data.get("height", 0)
-                            }
-                            self.latest_frames[cam_id] = frame_data
-                            # 不再广播帧数据，减少WebSocket负载
-                    
-                    elif topic_str.startswith("tracks."):
-                        cam_id = topic_str.split('.')[1]
-                        self.latest_tracks[cam_id] = data
-                        self._broadcast_data("tracks", data)
-
-                    elif topic_str == "coordinates.all":
-                        self.latest_detections = data
-                        self._broadcast_data("detections", data)
-                        
-                    elif topic_str == "fusion.global_tracks":
-                        # 处理融合轨迹数据，转换为前端期望的world_trajectory_update格式
-                        self.logger.info(f"收到融合轨迹数据: {len(data.get('global_tracks', []))} 轨迹")
-                        trajectory_data = self._process_fusion_tracks(data)
-                        if trajectory_data:
-                            self.logger.info(f"发送轨迹更新: {len(trajectory_data.get('trajectories', {}))} 轨迹")
-                            self._broadcast_data("world_trajectory_update", trajectory_data)
-                        else:
-                            self.logger.warning("融合轨迹数据处理失败或为空")
-
-                    # 记录收到的消息（仅用于调试）
+                    # 记录接收到的消息主题（限制频率）
                     if self.total_messages_received % 100 == 0:
-                        self.logger.info(f"已接收 {self.total_messages_received} 条ZMQ消息")
+                        self.logger.info(f"收到消息 #{self.total_messages_received}: 主题={topic}")
 
-            except zmq.Again:
-                # 超时，继续下一次循环
-                continue
-            except Exception as e:
-                self.logger.error(f"ZMQ数据接收循环发生严重错误: {e}", exc_info=True)
-                if not self.running:
+                    # 根据主题处理数据
+                    camera_id = topic.split('.')[-1]
+                    
+                    if topic.startswith("frames."):
+                        # 对于帧数据，直接缓存打包好的bytes
+                        self.latest_frames[camera_id] = packed_data
+                    elif topic.startswith("tracks."):
+                        # 对于tracks数据，作为bounding box显示的备用方案
+                        data = msgpack.loads(packed_data, raw=False)
+                        tracks = data.get("tracks", [])
+                        if tracks:
+                            # 转换tracks格式为前端期望的格式
+                            formatted_data = {
+                                "camera_id": camera_id,
+                                "timestamp": data.get("timestamp", time.time()),
+                                "tracks": tracks  # tracks已经包含bbox等信息
+                            }
+                            self.latest_tracks[camera_id] = formatted_data
+                            self._broadcast_data("local_tracks_update", formatted_data)
+                    elif topic.startswith("reid."):
+                        # 对于reid数据，解包并广播给前端画框（优先级更高）
+                        data = msgpack.loads(packed_data, raw=False)
+                        tracks = data.get("tracks", [])
+                        if tracks:  # 只有当reid有结果时才使用
+                            self.latest_tracks[camera_id] = data
+                            # 添加摄像头ID到数据中
+                            data["camera_id"] = camera_id
+                            self._broadcast_data("local_tracks_update", data)
+                    elif topic.startswith("fusion.global_tracks"):
+                        # 对于融合轨迹，解包并处理
+                        data = msgpack.loads(packed_data, raw=False)
+                        processed_data = self._process_fusion_tracks(data)
+                        if processed_data:
+                            self._broadcast_data("world_trajectory_update", processed_data)
+
+            except zmq.ZMQError as e:
+                if e.errno == zmq.ETERM:
+                    self.logger.info("ZMQ context terminated, stopping data loop.")
                     break
+                else:
+                    self.logger.error(f"ZMQ错误: {e}")
+                    time.sleep(1)
+            except Exception as e:
+                self.logger.error(f"数据处理循环发生严重错误: {e}")
+                self.logger.exception("详细错误信息:")
                 time.sleep(1)
-        
-        self.logger.info("API网关数据接收循环已停止")
-    
+
     def _process_fusion_tracks(self, fusion_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """处理融合轨迹数据，转换为前端期望的轨迹更新格式"""
         try:
@@ -600,39 +598,24 @@ async def get_floor_layout():
 
 @app.get("/api/cameras/{camera_id}/frame")
 async def get_camera_frame(camera_id: str):
-    """获取指定摄像头的最新帧数据"""
+    """获取指定摄像头的最新帧"""
     try:
-        if not gateway or not gateway.running:
-            raise HTTPException(status_code=503, detail="API网关未运行")
-        
-        frame_data = gateway.latest_frames.get(camera_id)
-        if not frame_data:
-            raise HTTPException(status_code=404, detail=f"摄像头 {camera_id} 无帧数据")
-        
-        track_data = gateway.latest_tracks.get(camera_id, {})
-        
-        # 按需进行Base64编码
-        jpeg_data = frame_data.get("jpeg_data", b"")
-        if isinstance(jpeg_data, bytes):
-            import base64
-            frame_b64 = base64.b64encode(jpeg_data).decode('utf-8')
-        else:
-            frame_b64 = jpeg_data  # 已经是字符串
-        
-        return {
-            "camera_id": camera_id,
-            "timestamp": frame_data.get("timestamp", time.time()),
-            "frame": frame_b64,  # base64编码的JPEG数据
-            "width": frame_data.get("width", 0),
-            "height": frame_data.get("height", 0),
-            "tracks": track_data.get("tracks", []),
-            "sync_status": "synced"
-        }
-    except HTTPException:
-        raise
+        frame_data_packed = gateway.latest_frames.get(camera_id)
+
+        if not frame_data_packed:
+            return Response(status_code=404, media_type="image/jpeg")
+
+        # 修复：解码 msgpack 数据
+        frame_data = msgpack.loads(frame_data_packed, raw=False)
+        jpeg_data = frame_data.get("frame")
+
+        if not jpeg_data:
+            return Response(status_code=404, media_type="image/jpeg")
+
+        return Response(content=jpeg_data, media_type="image/jpeg")
     except Exception as e:
-        gateway.logger.error(f"获取摄像头 {camera_id} 帧数据失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"获取帧数据失败: {str(e)}")
+        gateway.logger.error(f"获取摄像头 {camera_id} 帧数据失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
@@ -664,8 +647,3 @@ async def api_root():
         "version": "1.0",
         "docs": "/docs",
     }
-
-# --- Uvicorn Server ---
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)

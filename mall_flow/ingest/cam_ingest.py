@@ -151,36 +151,19 @@ class FrameGrabber:
                 # 如果是视频文件且支持循环播放，重新开始
                 if self.loop and not self.rtsp_url.startswith("rtsp://"):
                     try:
-                        self.logger.info(f"视频结束，重新循环播放: {self.camera_id}")
-                        # 安全地重新创建VideoCapture对象
-                        if self.cap:
-                            self.cap.release()
-                            self.cap = None
+                        self.logger.info(f"视频结束，重置播放头到第0帧: {self.camera_id}")
+                        # 关键修复：使用set方法重置视频，而不是重新创建对象
+                        self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         
-                        self.cap = cv2.VideoCapture(self.rtsp_url)
-                        if not self.cap or not self.cap.isOpened():
-                            self.logger.error(f"循环播放创建VideoCapture失败: {self.camera_id}")
-                            return None
-                            
-                        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                        self.cap.set(cv2.CAP_PROP_FPS, self.target_fps)
-                        
-                        # 跳转到视频中间部分，增加检测到人的概率
-                        total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                        if total_frames > 100:  # 只对有足够帧数的视频跳转
-                            middle_frame = total_frames // 3  # 跳转到1/3处
-                            self.cap.set(cv2.CAP_PROP_POS_FRAMES, middle_frame)
-                            self.logger.info(f"视频重新播放，跳转到第{middle_frame}帧 (总帧数:{total_frames})")
-                        
-                        ret, frame = self.cap.read()
+                        ret, frame = self.cap.read() # 尝试读取重置后的第一帧
                         
                         if ret and frame is not None:
-                            self.logger.info(f"循环播放重置成功: {self.camera_id}")
+                            self.logger.info(f"视频循环播放重置成功: {self.camera_id}")
                         else:
-                            self.logger.error(f"循环播放重置失败: {self.camera_id}")
+                            self.logger.error(f"视频循环播放重置失败，无法读取第一帧: {self.camera_id}")
                             return None
                     except Exception as e:
-                        self.logger.error(f"循环播放重置异常: {e}")
+                        self.logger.error(f"重置视频播放头异常: {e}")
                         return None
                         
                 if not ret or frame is None:
@@ -324,18 +307,23 @@ class CameraIngestor:
     
     def __init__(self):
         self.logger = get_logger("camera_ingestor")
+        self.running = False
+        self.cameras: Dict[str, FrameGrabber] = {}
+        self.threads: Dict[str, threading.Thread] = {}
         
         # ZMQ发布器 - 通过辅助函数创建，连接到代理前端
         self.zmq_context = zmq.Context()
-        self.zmq_socket = create_pub_socket(self.zmq_context)
+        self.zmq_publisher = create_pub_socket(self.zmq_context)
+        
+        # 线程锁，用于保护共享的ZMQ socket
+        self.zmq_lock = threading.Lock()
+        
+        # 统计
+        self.total_sent_frames = 0
+        self.total_sent_bytes = 0
         
         # 摄像头管理
-        self.grabbers: Dict[str, FrameGrabber] = {}
-        self.threads: Dict[str, threading.Thread] = {}
-        self.running = False
-        
-        # 性能监控
-        self.stats_timer = time.time()
+        self.setup_cameras()
         
     def setup_cameras(self) -> None:
         """设置摄像头"""
@@ -360,7 +348,7 @@ class CameraIngestor:
                 loop=config.get("loop", False)
             )
             
-            self.grabbers[camera_id] = grabber
+            self.cameras[camera_id] = grabber
     
     def start(self) -> None:
         """启动采集"""
@@ -373,13 +361,13 @@ class CameraIngestor:
         self.setup_cameras()
         
         # 连接所有摄像头
-        for camera_id, grabber in self.grabbers.items():
+        for camera_id, grabber in self.cameras.items():
             if not grabber.connect():
                 self.logger.error(f"摄像头 {camera_id} 连接失败")
         
         # 启动采集线程
         self.running = True
-        for camera_id, grabber in self.grabbers.items():
+        for camera_id, grabber in self.cameras.items():
             if grabber.connected:
                 thread = threading.Thread(
                     target=self._grab_loop,
@@ -409,18 +397,18 @@ class CameraIngestor:
             thread.join(timeout=5.0)
         
         # 断开所有摄像头
-        for grabber in self.grabbers.values():
+        for grabber in self.cameras.values():
             grabber.disconnect()
         
         # 关闭ZMQ
-        self.zmq_socket.close()
+        self.zmq_publisher.close()
         self.zmq_context.term()
         
         self.logger.info("摄像头采集器已停止")
     
     def _grab_loop(self, camera_id: str) -> None:
         """单个摄像头采集循环 - 增强错误处理版本"""
-        grabber = self.grabbers.get(camera_id)
+        grabber = self.cameras.get(camera_id)
         if not grabber:
             self.logger.error(f"找不到摄像头采集器: {camera_id}")
             return
@@ -519,65 +507,32 @@ class CameraIngestor:
         self.logger.info(f"摄像头 {camera_id} 采集循环结束")
     
     def _send_frame(self, frame_data: FrameData) -> None:
-        """发送帧数据到ZMQ - 增强错误处理版本"""
-        if not frame_data:
+        """发送帧数据到ZMQ"""
+        if not self.running:
             return
             
-        try:
-            # 安全检查数据完整性
-            if not frame_data.jpeg_data or len(frame_data.jpeg_data) == 0:
-                self.logger.warning(f"帧数据为空，跳过发送: {frame_data.camera_id}")
-                return
-                
-            if frame_data.width <= 0 or frame_data.height <= 0:
-                self.logger.warning(f"帧尺寸无效，跳过发送: {frame_data.camera_id} ({frame_data.width}x{frame_data.height})")
-                return
-            
-            # 序列化数据 - 使用二进制安全格式
-            try:
-                data = {
-                    "camera_id": frame_data.camera_id,
-                    "timestamp": frame_data.timestamp,
-                    "frame_number": frame_data.frame_number,
-                    "jpeg_data": frame_data.jpeg_data,
-                    "width": frame_data.width,
-                    "height": frame_data.height,
-                    "fps": frame_data.fps
-                }
-                
-                # 检查数据大小，避免过大的消息
-                if len(frame_data.jpeg_data) > 2 * 1024 * 1024:  # 2MB限制
-                    self.logger.warning(f"帧数据过大 {len(frame_data.jpeg_data)} bytes，跳过发送: {frame_data.camera_id}")
-                    return
-                
-                # 使用严格模式避免msgpack错误
-                packed_data = msgpack.packb(data, use_bin_type=True)
-                
-            except Exception as e:
-                self.logger.error(f"序列化帧数据失败: {frame_data.camera_id}, {e}")
-                return
-            
-            # 发送 (topic + data) - 使用统一的topic格式
-            try:
-                topic = f"frames.{frame_data.camera_id}".encode('utf-8')
-                
-                # 检查ZMQ socket状态
-                if not self.zmq_socket or self.zmq_socket.closed:
-                    self.logger.error(f"ZMQ socket已关闭，无法发送帧: {frame_data.camera_id}")
-                    return
-                
-                self.zmq_socket.send_multipart([topic, packed_data], zmq.NOBLOCK)
-                
-            except zmq.Again:
-                # 发送队列满，丢弃帧 - 这是正常情况，不记录错误
-                self.logger.debug(f"ZMQ队列满，丢弃帧: {frame_data.camera_id}")
-            except zmq.ZMQError as e:
-                self.logger.error(f"ZMQ发送错误: {frame_data.camera_id}, {e}")
-            except Exception as e:
-                self.logger.error(f"发送帧异常: {frame_data.camera_id}, {e}")
-                
-        except Exception as e:
-            self.logger.error(f"发送帧严重异常: {frame_data.camera_id}, {e}", exc_info=True)
+        topic = f"frames.{frame_data.camera_id}".encode('utf-8')
+        
+        # 修复: 将所有数据打包到一个消息体中，而不是多个部分
+        message_body = {
+            "timestamp": frame_data.timestamp,
+            "frame_number": frame_data.frame_number,
+            "width": frame_data.width,
+            "height": frame_data.height,
+            "fps": frame_data.fps,
+            "frame": frame_data.jpeg_data
+        }
+        
+        packed_message = msgpack.dumps(message_body, use_bin_type=True)
+        
+        # 使用锁保护对共享socket的访问
+        with self.zmq_lock:
+            # 确保只发送 topic 和 message 两部分
+            self.zmq_publisher.send_multipart([topic, packed_message])
+        
+        # 增加日志记录
+        self.total_sent_frames += 1
+        self.total_sent_bytes += len(packed_message)
     
     def _stats_loop(self) -> None:
         """统计循环 - 增加内存监控和垃圾回收"""
@@ -588,7 +543,7 @@ class CameraIngestor:
                 time.sleep(10.0)  # 每10秒记录一次统计
                 
                 # 记录摄像头统计信息
-                for camera_id, grabber in self.grabbers.items():
+                for camera_id, grabber in self.cameras.items():
                     if grabber.connected:
                         stats = {
                             "camera": camera_id,

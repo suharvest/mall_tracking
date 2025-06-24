@@ -61,14 +61,21 @@ class ModuleWatchdog:
                 "extra_env": {"KMP_DUPLICATE_LIB_OK": "TRUE"},
                 "health_check": self._check_reid_health,
                 "critical": True,
-                "start_order": 1,
+                "start_order": 2,
             },
             "project": {
                 "module_path": "mall_flow.calib.project",
                 "extra_env": None,
                 "health_check": self._check_project_health,
-                "critical": False,
-                "start_order": 1,
+                "critical": True,
+                "start_order": 3,
+            },
+            "fusion": {
+                "module_path": "mall_flow.fusion.service",
+                "extra_env": None,
+                "health_check": self._check_generic_health("fusion"),
+                "critical": True,
+                "start_order": 4,
             },
             "api": {
                 "command": [
@@ -79,7 +86,7 @@ class ModuleWatchdog:
                 ],
                 "health_check": self._check_api_health,
                 "critical": True,
-                "start_order": 2,
+                "start_order": 5,
             }
         }
     
@@ -184,6 +191,10 @@ class ModuleWatchdog:
         except Exception as e:
             self.logger.error(f"检查API模块健康状态失败: {e}")
             return False
+
+    def _check_generic_health(self, name: str) -> bool:
+        """通用健康检查，仅检查进程是否存活"""
+        return self._check_process_health(name)
 
     def _monitor_output(self, name: str, process: subprocess.Popen):
         """监控并记录模块的输出"""

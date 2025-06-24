@@ -18,7 +18,7 @@ def create_pub_socket(context: zmq.Context) -> zmq.Socket:
     return socket
 
 
-def create_sub_socket(context: zmq.Context, topics: list[str]) -> zmq.Socket:
+def create_sub_socket(context: zmq.Context, topics: list[str], conflate: bool = False) -> zmq.Socket:
     """
     创建一个连接到ZMQ代理后端的SUB套接字。
     所有订阅消息的模块都应使用此函数。
@@ -26,9 +26,13 @@ def create_sub_socket(context: zmq.Context, topics: list[str]) -> zmq.Socket:
     Args:
         context: ZMQ上下文。
         topics: 需要订阅的主题列表 (e.g., ["frames.", "detections."])。
+        conflate: 是否只接收最新的消息，丢弃旧的。
     """
     socket = context.socket(zmq.SUB)
     socket.connect(ZMQ_BACKEND_URI)
+    
+    if conflate:
+        socket.setsockopt(zmq.CONFLATE, 1)
     
     if not topics:
         # 如果主题列表为空，则订阅所有消息

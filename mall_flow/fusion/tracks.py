@@ -100,16 +100,25 @@ class GlobalTrackManager:
             'split_tracks': 0
         }
         
-    def create_new_track(self) -> GlobalTrack:
-        """创建新的全局轨迹"""
-        global_id = self.id_generator.generate()
-        track = GlobalTrack(global_id=global_id)
+    def create_new_track(self, global_id: Optional[int] = None) -> GlobalTrack:
+        """创建新的全局轨迹.
+        如果提供了 global_id (来自ReID), 则使用它。否则，生成一个新ID。
+        """
+        if global_id is None:
+            new_id = self.id_generator.generate()
+        else:
+            new_id = global_id
+            # 确保ID生成器不会在未来与这个ID冲突
+            if new_id >= self.id_generator._current_id:
+                self.id_generator._current_id = new_id + 1
+
+        track = GlobalTrack(global_id=new_id)
         track.status = 'tentative'
         
-        self.active_tracks[global_id] = track
+        self.active_tracks[new_id] = track
         self.stats['created_tracks'] += 1
         
-        self.logger.debug(f"创建新轨迹: {global_id}")
+        self.logger.debug(f"创建新轨迹: {new_id}")
         return track
     
     def update_tracks(self, track_updates: List[Tuple[int, FusedPosition]]):
@@ -134,9 +143,10 @@ class GlobalTrackManager:
         
         # 删除过期轨迹
         for global_id in expired_ids:
-            del self.active_tracks[global_id]
-            self.stats['deleted_tracks'] += 1
-            self.logger.debug(f"删除过期轨迹: {global_id}")
+            if global_id in self.active_tracks:
+                del self.active_tracks[global_id]
+                self.stats['deleted_tracks'] += 1
+                self.logger.debug(f"删除过期轨迹: {global_id}")
     
     def merge_tracks(self, track_id1: int, track_id2: int) -> Optional[int]:
         """合并两条轨迹"""
@@ -202,6 +212,22 @@ class GlobalTrackManager:
         
         return True
     
+    def find_closest_track(self, position: np.ndarray) -> Tuple[Optional[GlobalTrack], float]:
+        """为给定位置找到空间上最近的活跃轨迹"""
+        best_match = None
+        min_dist = float('inf')
+
+        for track in self.active_tracks.values():
+            if track.current_position is None:
+                continue
+            
+            dist = np.linalg.norm(track.current_position - position)
+            if dist < min_dist:
+                min_dist = dist
+                best_match = track
+        
+        return best_match, min_dist
+
     def split_track(self, track_id: int, split_time: float) -> Optional[int]:
         """分割轨迹"""
         if track_id not in self.active_tracks:

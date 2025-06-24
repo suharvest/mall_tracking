@@ -38,7 +38,7 @@ make check
 ```bash
 # 推荐启动方法 (按正确顺序启动所有模块)
 python run_all.py                               # 完整系统启动 (推荐)
-python watchdog.py                              # 带健康监控的系统启动
+python watchdog.py                              # 带健康监控的系统启动 (生产环境推荐)
 
 # 系统测试
 uv run python scripts/test_core_pipeline.py    # 核心管道测试 (推荐首次运行)
@@ -54,6 +54,7 @@ uv run python -m mall_flow.ingest.cam_ingest   # 数据采集
 uv run python -m mall_flow.detect.yolo         # 目标检测  
 uv run python -m mall_flow.reid.service        # 重识别
 uv run python -m mall_flow.calib.project       # 坐标变换
+uv run python -m mall_flow.fusion.service      # 数据融合
 uv run python -m mall_flow.api.main            # API网关
 ```
 
@@ -74,9 +75,9 @@ This is a real-time multi-camera people tracking system with the following pipel
 
 1. **Data Ingestion** (`mall_flow/ingest/`) - Captures video from RTSP cameras or local files
 2. **Object Detection & Tracking** (`mall_flow/detect/`) - YOLOv8n person detection + ByteTrack
-3. **Re-identification** (`mall_flow/reid/`) - CNN + Faiss HNSW for cross-camera person matching (PLANNED)
-4. **Coordinate Projection** (`mall_flow/calib/`) - Homography transformation to unified floor coordinates (PLANNED)
-5. **Analytics** (`mall_flow/analytics/`) - Heatmap generation, trajectory analysis, dwelling detection (PLANNED)
+3. **Re-identification** (`mall_flow/reid/`) - CNN + Faiss HNSW for cross-camera person matching
+4. **Coordinate Projection** (`mall_flow/calib/`) - Homography transformation to unified floor coordinates
+5. **Data Fusion** (`mall_flow/fusion/`) - Re-ID based track association and Kalman filtering
 6. **API Gateway** (`mall_flow/api/`) - FastAPI with REST endpoints and WebSocket streaming
 
 ### Key Architecture Points
@@ -115,15 +116,19 @@ This is a real-time multi-camera people tracking system with the following pipel
    - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `tracks.<camera_id>` 主题
 
 3. **重识别模块** (`reid/service.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `tracks.*`
-   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布重识别结果
+   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `tracks.*` 和 `frames.*`
+   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `reid.<camera_id>`
 
 4. **坐标变换模块** (`calib/project.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `tracks.*`
-   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `coordinates.*`
+   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `reid.*`
+   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `projection.<camera_id>`
 
-5. **API网关** (`api/main.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅所有主题
+5. **数据融合模块** (`fusion/service.py`):
+    - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `projection.*`
+    - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `fusion.global_tracks`
+
+6. **API网关** (`api/main.py`):
+   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `fusion.global_tracks`
 
 #### 关键架构点
 - **BIND vs CONNECT**: 只有ZMQ代理使用BIND，所有其他模块使用CONNECT
@@ -133,10 +138,13 @@ This is a real-time multi-camera people tracking system with the following pipel
 
 #### 启动顺序 (关键)
 1. **ZMQ代理服务** (必须首先启动，BIND端点)
-2. **其他模块** (任意顺序，都CONNECT到代理)
-3. **API网关** (可以最后启动)
+2. **数据采集 & 检测模块**
+3. **重识别模块**
+4. **坐标变换模块**
+5. **数据融合模块**
+6. **API网关** (可以最后启动)
 
-**重要**: 必须先启动ZMQ代理，否则其他模块无法连接！使用 `run_all.py` 可确保正确的启动顺序。
+**重要**: 必须先启动ZMQ代理，否则其他模块无法连接！使用 `run_all.py` 或 `watchdog.py` 可确保正确的启动顺序。
 
 ## 调试工具和诊断
 
@@ -193,14 +201,31 @@ cat configs/system.env | grep -E "(CONFIDENCE|THRESHOLD)"
 4. **模块启动失败** - 使用 `run_all.py` 统一启动，确保ZMQ代理先启动
 5. **API网关无数据** - 检查API统计 `/api/stats` 中的 `total_messages_received` 是否为0
 
+### 关键调试教训 (Key Debugging Lessons)
+
+-   **`AttributeError` due to Config Access**: `detect` 模块曾因使用 `config_manager.config` (用于文件配置) 而非 `config_manager.env_config` (用于环境变量) 访问配置而崩溃。**教训**: 必须严格区分不同配置源的访问API。
+
+-   **ZMQ Proxy Message Framing**: ZMQ的 `XPUB/XSUB` 代理模式会在消息前自动添加一个"订阅"帧，将一个`[topic, data]`消息变为`[subscription, topic, data]`。这会导致期望固定部分数量的消费者出现 `ValueError`。**教训**: ZMQ消费者必须编写得足够健壮，能够处理可变数量的消息部分，例如使用 `*_, topic, data = message_parts` 来安全地解包。
+
+-   **Numpy Serialization `TypeError`**: `msgpack` 库无法直接序列化 `numpy.float32` 等Numpy原生数值类型。**教训**: 在通过ZMQ发送数据前，所有包含Numpy对象的字典或列表都必须被"净化"，将Numpy数值转换为标准的Python `float` 或 `int`。
+
+-   **`KeyError` in Re-ID Service**: `reid` 服务曾因`tracks`数据比对应的`frames`数据先到达，导致查找帧数据时出现 `KeyError: 'jpeg_data'`。**教训**: 对于需要关联多个异步ZMQ主题的服务，必须实现一个内部缓存（例如基于时间戳的字典）。当一条数据到达时，先在缓存中查找其关联数据；如果未找到，则将当前数据存入缓存，等待其伙伴数据到达。
+
+-   **ZMQ Socket Thread Safety**: 在`cam_ingest.py`中，多个摄像头线程并发访问同一个ZMQ发布者socket实例导致了 `AssertionError` 崩溃。**教训**: ZMQ socket实例本身不是线程安全的。如果多个线程需要通过同一个socket发送消息，必须使用 `threading.Lock` 来保护socket的访问。
+
+-   **Frontend Blob vs. JSON**: 前端JS代码曾使用 `response.json()` 来处理从视频API返回的响应，但后端实际发送的是原始图像数据 (`image/jpeg`)。这导致了 `SyntaxError: Unexpected token`。**教训**: `fetch` API必须根据 `Content-Type` 使用正确的响应解析方法，对于图像应使用 `response.blob()`。
+
+-   **Canvas Overlay for Bounding Boxes**: 在视频上绘制边界框的正确且高效的方式是在HTML中，将`<canvas>`元素绝对定位在`<video>`元素之上。**教训**: 视频播放和覆盖层（如边界框、标签）的渲染应在独立的循环中进行，并通过共享状态（如最新的边界框坐标）来同步，这样可以获得最佳性能并避免逻辑混淆。
+
 ### Critical Data Flow
 
 Each module publishes/subscribes to specific ZMQ topics:
 - `frames.<camera_id>` - Raw video frames (JPEG encoded)
 - `detections.<camera_id>` - YOLO detection results
-- `tracks.<camera_id>` - ByteTrack tracking results  
-- `coordinates.all` - Transformed world coordinates
-- `analytics.results` - Analysis results (heatmaps, metrics)
+- `tracks.<camera_id>` - ByteTrack tracking results
+- `reid.<camera_id>` - Re-identification results (with global_id)
+- `projection.<camera_id>` - Projected world coordinates
+- `fusion.global_tracks` - Final fused trajectory data
 
 ### Configuration Structure
 
@@ -292,8 +317,9 @@ logs/              # 系统日志(按日期归档)
 - `frames.<camera_id>` - 原始视频帧
 - `detections.<camera_id>` - YOLO检测结果
 - `tracks.<camera_id>` - ByteTrack追踪结果
-- `fusion.global_tracks` - 融合后的全局轨迹 ← 新增
-- `coordinates.all` - 世界坐标变换结果
+- `reid.<camera_id>` - Re-identification results (with global_id)
+- `projection.<camera_id>` - Projected world coordinates
+- `fusion.global_tracks` - Final fused trajectory data
 
 ### 关键测试命令
 ```bash

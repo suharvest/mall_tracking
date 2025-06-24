@@ -7,6 +7,7 @@ import signal
 import sys
 import subprocess
 import os
+import argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 
@@ -22,21 +23,21 @@ ALL_MODULES: List[Tuple[str, str, Optional[Dict[str, str]]]] = [
     ("zmq_proxy", "mall_flow.comm.zmq_proxy", None),
     ("ingest", "mall_flow.ingest.cam_ingest", None),
     ("detect", "mall_flow.detect.yolo", None),
-    ("fusion", "mall_flow.fusion.service", None),  # 重新启用融合服务
-    # ("reid", "mall_flow.reid.service", {"KMP_DUPLICATE_LIB_OK": "TRUE"}),  # 暂时禁用，等融合稳定后再启用
-    ("project", "mall_flow.calib.project", None), 
-    # ("analytics", "mall_flow.analytics.core"), # 根据需要启用
+    ("reid", "mall_flow.reid.service", {"KMP_DUPLICATE_LIB_OK": "TRUE"}),
+    ("projection", "mall_flow.calib.project", None),
+    ("fusion", "mall_flow.fusion.service", None),
 ]
 
 
 class AllInOneManager:
     """一体化管理器"""
 
-    def __init__(self):
+    def __init__(self, log_modules: Optional[List[str]] = None):
         setup_logging()
         self.logger = get_logger("run_all")
         self.processes: Dict[str, subprocess.Popen] = {}
         self.running = True
+        self.log_modules = log_modules
 
     def start_module(self, name: str, module_path: str, extra_env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
         """启动一个模块并返回其进程对象"""
@@ -62,6 +63,7 @@ class AllInOneManager:
             # 为每个进程的输出创建一个监控线程
             threading.Thread(target=self._monitor_output, args=(name, process), daemon=True).start()
             
+
             # 增加一个快速检查，确保进程在启动后没有立刻崩溃
             time.sleep(0.5)
             if process.poll() is not None:
@@ -81,14 +83,19 @@ class AllInOneManager:
 
     def _monitor_output(self, name: str, process: subprocess.Popen):
         """监控并记录模块的输出"""
+        
+        def log_pipe(pipe, log_func):
+            for line in iter(pipe.readline, ''):
+                if self.running and (self.log_modules is None or name in self.log_modules):
+                    log_func(f"[{name}] {line.strip()}")
+
         # 监控 stdout
-        for line in iter(process.stdout.readline, ''):
-            if self.running:
-                self.logger.info(f"[{name}/stdout] {line.strip()}")
+        stdout_thread = threading.Thread(target=log_pipe, args=(process.stdout, self.logger.info), daemon=True)
+        stdout_thread.start()
+        
         # 监控 stderr
-        for line in iter(process.stderr.readline, ''):
-            if self.running:
-                self.logger.warning(f"[{name}/stderr] {line.strip()}")
+        stderr_thread = threading.Thread(target=log_pipe, args=(process.stderr, self.logger.warning), daemon=True)
+        stderr_thread.start()
 
     def start_web_server(self):
         """在后台启动Uvicorn Web服务器"""
@@ -207,5 +214,16 @@ class AllInOneManager:
 
 
 if __name__ == "__main__":
-    manager = AllInOneManager()
+    parser = argparse.ArgumentParser(description="Mall Flow - All-in-one startup script.")
+    parser.add_argument(
+        "--logs",
+        type=str,
+        default=None,
+        help="Comma-separated list of modules to show logs for (e.g., 'fusion,detect'). Shows all by default.",
+    )
+    args = parser.parse_args()
+
+    log_modules_list = args.logs.split(',') if args.logs else None
+
+    manager = AllInOneManager(log_modules=log_modules_list)
     manager.run()

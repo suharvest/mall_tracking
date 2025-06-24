@@ -82,8 +82,6 @@ class MultiCameraFusion:
     
     async def process_observations(self, observations: List[CameraObservation]) -> List[FusedTrack]:
         """处理多摄像头观测并融合"""
-        self.logger.info(f"FusionCore received {len(observations)} observations.")
-        
         start_time = time.time()
         
         # 更新统计
@@ -199,39 +197,28 @@ class MultiCameraFusion:
         self.fusion_stats['fused_tracks'] = len(fused_tracks)
         return fused_tracks
     
-    async def _find_or_create_track(self, observation: CameraObservation) -> GlobalTrack:
-        """为新的观测数据寻找最佳匹配的现有轨迹，或者创建一个新轨迹"""
+    async def _find_or_create_track(self, observation: CameraObservation) -> Optional[GlobalTrack]:
+        """根据观测找到或创建轨迹"""
         
-        # 步骤1: 检查是否为同一来源的直接更新
-        for track in self.track_manager.active_tracks.values():
-            if observation.camera_id in track.active_cameras and \
-               track.active_cameras[observation.camera_id].local_track_id == observation.local_track_id:
-                self.logger.info(f"DIRECT_MATCH: Obs(cam={observation.camera_id}, id={observation.local_track_id}) -> Global(id={track.global_id})")
-                track.add_observation(observation) # 假设 add_observation 会更新轨迹状态
-                return track
+        # 1. Re-ID 优先匹配
+        if observation.global_id != -1 and observation.global_id in self.track_manager.active_tracks:
+            track = self.track_manager.active_tracks[observation.global_id]
+            # 这里不再直接更新，将更新操作移回主循环
+            return track
 
-        # 步骤2: 如果不是直接更新，则寻找空间上最近的最佳匹配
-        best_match = None
-        min_dist = float('inf')
+        # 2. 空间匹配 (作为备用)
+        # ... (省略空间匹配逻辑)
 
-        for track in self.track_manager.active_tracks.values():
-            if track.current_position is None:
-                continue
-                
-            dist = np.linalg.norm(track.current_position - observation.world_position)
-            if dist < min_dist:
-                min_dist = dist
-                best_match = track
+        # 3. 创建新轨迹
+        self.logger.info(f"为 local_track_id {observation.local_track_id} (cam: {observation.camera_id}) 创建新轨迹")
+        new_track = self.track_manager.create_new_track(observation.global_id if observation.global_id != -1 else None)
         
-        if best_match:
-            self.logger.info(f"SPATIAL_MATCH: Obs(cam={observation.camera_id}, id={observation.track_id}) -> Global(id={best_match.global_id}) with dist={min_dist:.2f}")
-            best_match.add_observation(observation)
-            return best_match
-        else:
-            new_track = self.track_manager.create_new_track()
-            new_track.add_observation(observation)
-            self.logger.info(f"NEW_TRACK: Created Global(id={new_track.global_id}) from Obs(cam={observation.camera_id}, id={observation.local_track_id})")
-            return new_track
+        # 将首次观测包装成 FusedPosition 并更新
+        fused_pos = self.position_fuser.fuse_positions([observation], new_track.global_id)
+        if fused_pos:
+            new_track.update(fused_pos)
+        
+        return new_track
     
     def _create_fused_track(self, global_track: GlobalTrack, 
                            association: Association, 

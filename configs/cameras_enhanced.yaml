@@ -51,6 +51,7 @@ cameras:
     
     # 标定质量评分（用于融合权重）
     calibration_quality: 0.95
+    homography_path: "configs/homography/HallWide_h.json"
     
   HallSeg:
     url: "../citic-mtmc-dataset/capture1/HallSeg.mp4"
@@ -81,6 +82,7 @@ cameras:
     ]
     adjacent_cameras: ["HallWide", "PC"]
     calibration_quality: 0.90
+    homography_path: "configs/homography/HallSeg_h.json"
     
   PC:
     url: "../citic-mtmc-dataset/capture1/PC.mp4"
@@ -112,6 +114,7 @@ cameras:
     ]
     adjacent_cameras: ["HallSeg", "PF", "Showroom"]
     calibration_quality: 0.92
+    homography_path: "configs/homography/PC_h.json"
     
   PF:
     url: "../citic-mtmc-dataset/capture1/PF.mp4"
@@ -142,6 +145,7 @@ cameras:
     ]
     adjacent_cameras: ["PC", "Showroom"]
     calibration_quality: 0.88
+    homography_path: "configs/homography/PF_h.json"
     
   Showroom:
     url: "../citic-mtmc-dataset/capture1/Showroom.mp4"
@@ -175,6 +179,7 @@ cameras:
     ]
     adjacent_cameras: ["PC", "PF"]
     calibration_quality: 0.85  # 单应矩阵精度可能略低
+    homography_path: "configs/homography/Showroom_h.json"
 
 # 融合配置
 fusion:

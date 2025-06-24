@@ -76,6 +76,13 @@ class SpatioTemporalConstraints:
         distance = np.linalg.norm(new_observation.world_position - track.last_position)
         
         if distance > self.max_teleport_distance:
+            self.logger.warning(
+                f"轨迹 {track.global_id} (cam: {new_observation.camera_id}) 违反时空约束: "
+                f"距离过大: {distance:.2f}m > {self.max_teleport_distance}m. "
+                f"详情: TrackPos={np.array2string(track.last_position, precision=2)}, "
+                f"ObsPos={np.array2string(new_observation.world_position, precision=2)}, "
+                f"dt={dt:.2f}s"
+            )
             return ValidationResult(
                 valid=False,
                 reason=f"距离过大: {distance:.2f}m",
