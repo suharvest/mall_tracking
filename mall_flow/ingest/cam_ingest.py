@@ -339,11 +339,13 @@ class CameraIngestor:
                 roi_data = config["roi"]
                 roi = (tuple(roi_data[0]), tuple(roi_data[1]))
             
-            # 创建采集器
+            # 创建采集器 - 使用统一的处理帧率
+            env_config = config_manager.env_config
+            processing_fps = env_config.get("processing_fps", 8)  # 统一处理帧率
             grabber = FrameGrabber(
                 camera_id=camera_id,
                 rtsp_url=config["url"],
-                target_fps=5,
+                target_fps=processing_fps,
                 roi=roi,
                 loop=config.get("loop", False)
             )

@@ -42,7 +42,7 @@ class OSNetFeatureExtractor:
         
         # 默认权重路径
         if model_path is None:
-            model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_imagenet.pth"
+            model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_msmt17_combineall_256x128.pth"
         
         # 检查权重文件
         if not os.path.exists(model_path):
@@ -346,14 +346,21 @@ class OSBlock(nn.Module):
         )
         
         # 5x5卷积分支（用两个3x3代替）
-        self.conv5x5 = nn.Sequential(
-            nn.Conv2d(inplanes, planes // 4, 3, stride=1, padding=1, bias=False),
-            nn.BatchNorm2d(planes // 4),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(planes // 4, planes // 4, 3, stride=stride, padding=1, bias=False),
-            nn.BatchNorm2d(planes // 4),
-            nn.ReLU(inplace=True)
-        )
+        if stride == 1:
+            self.conv5x5 = nn.Sequential(
+                nn.Conv2d(inplanes, planes // 4, 3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(planes // 4),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(planes // 4, planes // 4, 3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(planes // 4),
+                nn.ReLU(inplace=True)
+            )
+        else:
+            self.conv5x5 = nn.Sequential(
+                nn.Conv2d(inplanes, planes // 4, 3, stride=stride, padding=1, bias=False),
+                nn.BatchNorm2d(planes // 4),
+                nn.ReLU(inplace=True)
+            )
         
         # 最大池化分支
         if stride == 1:

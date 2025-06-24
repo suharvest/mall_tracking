@@ -14,6 +14,7 @@ def create_pub_socket(context: zmq.Context) -> zmq.Socket:
     所有发布消息的模块都应使用此函数。
     """
     socket = context.socket(zmq.PUB)
+    socket.setsockopt(zmq.SNDHWM, 10)  # 设置发送高水位线，减少缓冲
     socket.connect(ZMQ_FRONTEND_URI)
     return socket
 
@@ -29,6 +30,7 @@ def create_sub_socket(context: zmq.Context, topics: list[str], conflate: bool = 
         conflate: 是否只接收最新的消息，丢弃旧的。
     """
     socket = context.socket(zmq.SUB)
+    socket.setsockopt(zmq.RCVHWM, 10)  # 设置接收高水位线，减少缓冲
     socket.connect(ZMQ_BACKEND_URI)
     
     if conflate:

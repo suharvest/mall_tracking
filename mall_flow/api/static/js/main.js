@@ -74,6 +74,17 @@ class MallFlowApp {
         
         // WebSocket心跳检测
         this.startWebSocketHeartbeat();
+        
+        // 启动检测数据轮询 (代替WebSocket)
+        this.startDetectionPolling();
+        
+        // 启动轨迹数据轮询 (代替WebSocket)
+        this.startTrajectoryPolling();
+        
+        // 移除测试代码
+        // setTimeout(() => {
+        //     this.testBBoxDrawing();
+        // }, 5000);
     }
     
     initDOMElements() {
@@ -394,13 +405,30 @@ class MallFlowApp {
     drawVideoOverlays() {
         // Log to confirm this function is being called
         console.log('[drawVideoOverlays] Drawing overlays...');
+        
+        // 统计摄像头数据
+        let camerasWithTracks = 0;
+        let totalTracks = 0;
 
         Object.entries(this.videoCanvases).forEach(([cameraId, canvasData]) => {
             const { overlayCtx, overlayCanvas, tracks, sourceWidth, sourceHeight } = canvasData;
             
             overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+            
+            // 统计数据
+            if (tracks && tracks.length > 0) {
+                camerasWithTracks++;
+                totalTracks += tracks.length;
+            }
 
             if (!tracks || tracks.length === 0 || !sourceWidth || !sourceHeight) {
+                if (cameraId === 'PC') {
+                    console.log(`[drawVideoOverlays] ${cameraId} 跳过绘制:`, {
+                        tracks: tracks ? tracks.length : 'null',
+                        sourceWidth,
+                        sourceHeight
+                    });
+                }
                 return;
             }
 
@@ -412,9 +440,14 @@ class MallFlowApp {
             const scaleX = overlayCanvas.width / sourceWidth;
             const scaleY = overlayCanvas.height / sourceHeight;
 
-            tracks.forEach(track => {
+            tracks.forEach((track, index) => {
                 const { bbox, local_track_id, global_id } = track;
                 if (!bbox) return;
+
+                // 调试：输出绘制信息
+                if (cameraId === 'PC') {
+                    console.log(`[绘制] ${cameraId} 轨迹${index}: local_id=${local_track_id}, global_id=${global_id}, bbox=${bbox}`);
+                }
 
                 const [x1, y1, x2, y2] = bbox;
 
@@ -437,6 +470,11 @@ class MallFlowApp {
                 overlayCtx.fillText(id_text, scaledX, scaledY - 5);
             });
         });
+        
+        // 输出统计信息
+        if (totalTracks > 0) {
+            console.log(`[drawVideoOverlays] 绘制完成: ${camerasWithTracks} 个摄像头, ${totalTracks} 个轨迹`);
+        }
     }
     
     updateHotspots(hotspots) {
@@ -1209,6 +1247,14 @@ class MallFlowApp {
         // Log the received track data for debugging
         console.log('[updateLocalTracks] Received data:', data);
 
+        // 添加时间戳验证，忽略超过30秒的旧数据（更宽松）
+        const currentTime = Date.now() / 1000;
+        const dataTimestamp = data.timestamp;
+        if (dataTimestamp && (currentTime - dataTimestamp) > 30.0) {
+            console.log(`[updateLocalTracks] 忽略旧数据: 当前=${currentTime.toFixed(2)}, 数据=${dataTimestamp.toFixed(2)}, 差异=${(currentTime - dataTimestamp).toFixed(2)}s`);
+            return;
+        }
+
         const cameraId = data.camera_id;
         const videoData = this.videoCanvases[cameraId];
         if (videoData) {
@@ -1216,10 +1262,115 @@ class MallFlowApp {
             if (data.frame_width && data.frame_height) {
                 videoData.sourceWidth = data.frame_width;
                 videoData.sourceHeight = data.frame_height;
+                console.log(`[updateLocalTracks] 设置 ${cameraId} 帧尺寸: ${data.frame_width}x${data.frame_height}`);
+            } else {
+                console.log(`[updateLocalTracks] ${cameraId} 缺少帧尺寸信息:`, data);
             }
-            // 更新轨迹数据，包含bbox
-            videoData.tracks = data.tracks || [];
+            
+            // 更新轨迹数据，支持tracks和global_tracks
+            const newTracks = data.tracks || data.global_tracks || [];
+            
+            // 去重：按global_id或local_track_id去重
+            const uniqueTracks = [];
+            const seenIds = new Set();
+            
+            newTracks.forEach(track => {
+                const id = track.global_id || track.local_track_id;
+                if (!seenIds.has(id)) {
+                    seenIds.add(id);
+                    uniqueTracks.push(track);
+                }
+            });
+            
+            videoData.tracks = uniqueTracks;
+            
+            console.log(`[updateLocalTracks] ${cameraId} 轨迹更新:`, {
+                tracks_count: videoData.tracks.length,
+                sourceWidth: videoData.sourceWidth,
+                sourceHeight: videoData.sourceHeight,
+                has_frame_size: !!(data.frame_width && data.frame_height)
+            });
+            
+            if (videoData.tracks.length > 0) {
+                console.log(`[updateLocalTracks] 更新摄像头 ${cameraId} 的 ${videoData.tracks.length} 个轨迹，第一个:`, videoData.tracks[0]);
+            }
+        } else {
+            console.log(`[updateLocalTracks] 找不到摄像头 ${cameraId} 的videoData`);
         }
+    }
+    
+    startDetectionPolling() {
+        console.log('🔄 启动检测数据轮询');
+        console.log('📷 可用摄像头:', Object.keys(this.cameras));
+        console.log('🎥 初始化的videoCanvases:', Object.keys(this.videoCanvases));
+        
+        // 每500ms轮询一次检测数据
+        setInterval(async () => {
+            const cameraIds = Object.keys(this.cameras);
+            for (const cameraId of cameraIds) {
+                try {
+                    const response = await fetch(`/api/cameras/${cameraId}/detections`);
+                    if (response.ok) {
+                        const data = await response.json();
+                        if (data.global_tracks && data.global_tracks.length > 0) {
+                            console.log(`📊 轮询到 ${cameraId} 的 ${data.global_tracks.length} 个检测，时间戳: ${data.timestamp}`);
+                            console.log(`📊 第一个检测:`, data.global_tracks[0]);
+                            // 将global_tracks转换为tracks格式并调用更新
+                            this.updateLocalTracks({
+                                camera_id: cameraId,
+                                global_tracks: data.global_tracks,
+                                timestamp: data.timestamp,
+                                frame_width: data.frame_width,
+                                frame_height: data.frame_height
+                            });
+                        } else {
+                            console.log(`📊 ${cameraId} 没有检测数据:`, data.global_tracks?.length || 'undefined');
+                        }
+                    }
+                } catch (error) {
+                    console.error(`❌ 轮询摄像头 ${cameraId} 检测数据失败:`, error);
+                }
+            }
+        }, 200); // 200ms轮询间隔，提高响应速度
+    }
+    
+    startTrajectoryPolling() {
+        console.log('🗺️ 启动轨迹数据轮询');
+        
+        // 每1秒轮询一次轨迹数据 (较低频率)
+        setInterval(async () => {
+            try {
+                const response = await fetch('/api/trajectories');
+                if (response.ok) {
+                    const data = await response.json();
+                    if (data.trajectories && Object.keys(data.trajectories).length > 0) {
+                        console.log(`🗺️ 轮询到 ${Object.keys(data.trajectories).length} 个轨迹`);
+                        // 模拟WebSocket消息格式
+                        this.updateWorldTrajectories(data);
+                    }
+                }
+            } catch (error) {
+                console.error('❌ 轮询轨迹数据失败:', error);
+            }
+        }, 1000); // 1秒轮询间隔
+    }
+    
+    testBBoxDrawing() {
+        console.log('🧪 测试包围盒绘制');
+        
+        // 检查Canvas状态
+        Object.entries(this.videoCanvases).forEach(([cameraId, canvasData]) => {
+            const { overlayCanvas, overlayCtx } = canvasData;
+            console.log(`🎥 ${cameraId} Canvas状态:`, {
+                width: overlayCanvas.width,
+                height: overlayCanvas.height,
+                offsetWidth: overlayCanvas.offsetWidth,
+                offsetHeight: overlayCanvas.offsetHeight,
+                style: overlayCanvas.style.cssText
+            });
+        });
+        
+        // 删除测试数据干扰，使用真实数据流
     }
 }
 

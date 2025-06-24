@@ -60,7 +60,7 @@ class TorchReidExtractor:
         
         # 默认权重路径
         if model_path is None:
-            model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_imagenet.pth"
+            model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_msmt17_combineall_256x128.pth"
         
         # 加载权重
         if os.path.exists(model_path):

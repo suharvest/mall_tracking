@@ -4,6 +4,7 @@ import asyncio
 import time
 import threading
 import json
+import queue
 from typing import List, Dict, Optional, Any, Set
 from datetime import datetime, timedelta
 import zmq
@@ -171,6 +172,7 @@ class APIGateway:
         self.latest_detections: Dict[str, Any] = {}
         self.latest_frames: Dict[str, Any] = {}
         self.latest_tracks: Dict[str, Any] = {}
+        self.latest_projections: Dict[str, Any] = {}
         
         # 运行控制
         self.running = False
@@ -184,8 +186,8 @@ class APIGateway:
         self.last_broadcast_time = 0
         self.min_broadcast_interval = 0.05  # 50ms = 20 FPS max broadcast rate
         
-        # Queue for thread-safe communication
-        self.broadcast_queue = asyncio.Queue(maxsize=100)
+        # 队列用于线程间通信 (初始化为None，在async context中创建)
+        self.broadcast_queue = None
         
         # 初始化数据库
         self._setup_database()
@@ -196,19 +198,21 @@ class APIGateway:
         # 短暂等待以确保连接建立
         time.sleep(1)
         
-        # 启动数据接收线程
-        self.running = True
-        self.data_thread = threading.Thread(
-            target=self._data_loop,
-            daemon=True
-        )
-        self.data_thread.start()
+        # 初始化但不立即启动数据线程
+        self.running = False
         
-        self.logger.info(f"API网关已启动，数据线程状态: {self.data_thread.is_alive()}")
+        self.logger.info("API网关已初始化")
     
     def start(self) -> None:
-        """启动API网关 - 已在__init__中启动，这里只是保持兼容"""
-        pass
+        """启动API网关数据线程"""
+        if not self.running:
+            self.running = True
+            self.data_thread = threading.Thread(
+                target=self._data_loop,
+                daemon=True
+            )
+            self.data_thread.start()
+            self.logger.info(f"API网关数据线程已启动，状态: {self.data_thread.is_alive()}")
     
     def stop(self) -> None:
         """停止API网关"""
@@ -272,28 +276,22 @@ class APIGateway:
                     if topic.startswith("frames."):
                         # 对于帧数据，直接缓存打包好的bytes
                         self.latest_frames[camera_id] = packed_data
-                    elif topic.startswith("tracks."):
-                        # 对于tracks数据，作为bounding box显示的备用方案
-                        data = msgpack.loads(packed_data, raw=False)
-                        tracks = data.get("tracks", [])
-                        if tracks:
-                            # 转换tracks格式为前端期望的格式
-                            formatted_data = {
-                                "camera_id": camera_id,
-                                "timestamp": data.get("timestamp", time.time()),
-                                "tracks": tracks  # tracks已经包含bbox等信息
-                            }
-                            self.latest_tracks[camera_id] = formatted_data
-                            self._broadcast_data("local_tracks_update", formatted_data)
                     elif topic.startswith("reid."):
-                        # 对于reid数据，解包并广播给前端画框（优先级更高）
+                        # 对于reid数据，解包并缓存
                         data = msgpack.loads(packed_data, raw=False)
-                        tracks = data.get("tracks", [])
-                        if tracks:  # 只有当reid有结果时才使用
-                            self.latest_tracks[camera_id] = data
-                            # 添加摄像头ID到数据中
-                            data["camera_id"] = camera_id
-                            self._broadcast_data("local_tracks_update", data)
+                        self.latest_tracks[camera_id] = data
+                        # 添加摄像头ID到数据中
+                        data["camera_id"] = camera_id
+                        global_tracks = data.get("global_tracks", [])
+                        self.logger.info(f"API收到Reid数据: {camera_id}, 全局轨迹数: {len(global_tracks)}")
+                        # 简化：不使用WebSocket，让前端通过REST API获取
+                        # self._broadcast_data("local_tracks_update", data)
+                    elif topic.startswith("projection."):
+                        # 对于投影数据，解包并缓存 (包含世界坐标)
+                        data = msgpack.loads(packed_data, raw=False)
+                        self.latest_projections[camera_id] = data
+                        projected_tracks = data.get("tracks", [])
+                        self.logger.info(f"API收到投影数据: {camera_id}, 投影轨迹数: {len(projected_tracks)}")
                     elif topic.startswith("fusion.global_tracks"):
                         # 对于融合轨迹，解包并处理
                         data = msgpack.loads(packed_data, raw=False)
@@ -393,26 +391,48 @@ class APIGateway:
         return colors[global_id % len(colors)]
 
     def _broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
-        """将广播任务安全地提交到事件循环，并进行速率限制"""
+        """将广播数据放入队列，由主事件循环处理"""
         
-        # Rate limit here, before scheduling anything on the event loop
+        # Rate limit here
         current_time = time.time()
         if current_time - self.last_broadcast_time < self.min_broadcast_interval:
+            self.logger.debug(f"广播被限流: {data_type}")
             return
         self.last_broadcast_time = current_time
 
-        message_data = json.dumps({"type": data_type, "data": data, "timestamp": time.time()})
-        try:
-            loop = asyncio.get_running_loop()
-            asyncio.run_coroutine_threadsafe(
-                self.websocket_manager.broadcast(message_data),
-                loop
-            )
-        except RuntimeError:
-            # self.logger.warning("事件循环未运行，无法广播WebSocket消息。")
-            pass # 在关闭时可能会发生
-        except Exception as e:
-            self.logger.error(f"提交WebSocket广播任务时出错: {e}")
+        self.logger.info(f"队列WebSocket消息: {data_type}, 数据keys: {list(data.keys())}")
+        
+        if self.broadcast_queue is not None:
+            try:
+                # 非阻塞放入队列
+                broadcast_item = {
+                    "type": data_type,
+                    "data": data,
+                    "timestamp": time.time()
+                }
+                
+                # 使用线程安全的方式向asyncio队列添加项
+                def put_in_queue():
+                    try:
+                        self.broadcast_queue.put_nowait(broadcast_item)
+                        self.logger.info(f"WebSocket消息已入队: {data_type}")
+                        return True
+                    except:
+                        self.logger.warning(f"队列已满，丢弃广播: {data_type}")
+                        return False
+                
+                # 在事件循环中执行
+                try:
+                    loop = asyncio.get_running_loop()
+                    # 使用call_soon_threadsafe来线程安全地操作队列
+                    loop.call_soon_threadsafe(put_in_queue)
+                except RuntimeError:
+                    self.logger.warning("事件循环未运行，无法入队WebSocket消息")
+                    
+            except Exception as e:
+                self.logger.warning(f"无法入队广播消息: {data_type}, 错误: {e}")
+        else:
+            self.logger.warning("广播队列未初始化")
 
     async def _async_broadcast_data(self, data_type: str, data: Dict[str, Any]) -> None:
         """(已废弃) 异步广播数据 - 现在由WebSocketManager处理"""
@@ -448,14 +468,25 @@ class APIGateway:
         self.logger.info("广播循环已启动")
         while self.running:
             try:
-                message = await self.broadcast_queue.get()
-                await self.websocket_manager.broadcast(message)
+                # 从队列获取广播项
+                broadcast_item = await self.broadcast_queue.get()
+                
+                # 转换为JSON字符串
+                message_data = json.dumps(broadcast_item)
+                
+                # 广播给所有WebSocket连接
+                await self.websocket_manager.broadcast(message_data)
+                self.websocket_broadcasts += 1
+                
+                self.logger.info(f"已广播WebSocket消息: {broadcast_item['type']}")
+                
                 self.broadcast_queue.task_done()
             except asyncio.CancelledError:
                 self.logger.info("广播循环被取消。")
                 break
             except Exception as e:
                 self.logger.error(f"广播循环发生错误: {e}", exc_info=True)
+                await asyncio.sleep(0.1)  # 发生错误时短暂等待
 
 
 # ------------------- FastAPI App -------------------
@@ -469,6 +500,15 @@ async def lifespan(app: FastAPI):
         logger.info("正在启动API网关...")
         
         gateway = APIGateway()
+        
+        # 创建async队列用于线程间通信
+        gateway.broadcast_queue = asyncio.Queue(maxsize=100)
+        
+        # 等待一下确保FastAPI完全启动
+        await asyncio.sleep(1)
+        
+        # 启动数据线程 (现在事件循环已经运行)
+        gateway.start()
         
         # Start the broadcaster loop as a background task
         broadcaster_task = asyncio.create_task(gateway._broadcaster_loop())
@@ -615,6 +655,67 @@ async def get_camera_frame(camera_id: str):
         return Response(content=jpeg_data, media_type="image/jpeg")
     except Exception as e:
         gateway.logger.error(f"获取摄像头 {camera_id} 帧数据失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/cameras/{camera_id}/detections")
+async def get_camera_detections(camera_id: str):
+    """获取指定摄像头的最新检测数据（包含全局ID）"""
+    try:
+        track_data = gateway.latest_tracks.get(camera_id)
+        
+        if not track_data:
+            return JSONResponse(content={
+                "camera_id": camera_id,
+                "global_tracks": [],
+                "timestamp": time.time()
+            })
+        
+        # 返回Reid数据（包含全局ID和帧尺寸）
+        result = {
+            "camera_id": camera_id,
+            "global_tracks": track_data.get("global_tracks", []),
+            "timestamp": track_data.get("timestamp", time.time()),
+            "frame_width": track_data.get("frame_width", 1920),  # 默认值
+            "frame_height": track_data.get("frame_height", 1080)  # 默认值
+        }
+        
+        gateway.logger.debug(f"返回摄像头 {camera_id} 检测数据: {len(result['global_tracks'])} 个轨迹")
+        return JSONResponse(content=result)
+        
+    except Exception as e:
+        gateway.logger.error(f"获取摄像头 {camera_id} 检测数据失败: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/trajectories")
+async def get_trajectories():
+    """获取当前的世界轨迹数据"""
+    try:
+        # 从latest_projections构建轨迹数据
+        trajectories = {}
+        
+        for camera_id, projection_data in gateway.latest_projections.items():
+            projected_tracks = projection_data.get("tracks", [])
+            for track in projected_tracks:
+                global_id = track.get("global_id")
+                world_position = track.get("world_position")
+                if global_id and world_position and len(world_position) >= 2:
+                    x, y = world_position[0], world_position[1]
+                    trajectories[str(global_id)] = {
+                        "points": [{"x": x, "y": y}],
+                        "color": f"hsl({(global_id * 137) % 360}, 70%, 50%)",
+                        "active": True,
+                        "last_camera": camera_id
+                    }
+        
+        result = {
+            "trajectories": trajectories,
+            "timestamp": time.time()
+        }
+        
+        return JSONResponse(content=result)
+        
+    except Exception as e:
+        gateway.logger.error(f"获取轨迹数据失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.websocket("/ws")

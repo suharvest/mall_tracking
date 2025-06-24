@@ -59,13 +59,27 @@ class YOLODetector:
 
     def track(self, frame: np.ndarray) -> List[Any]:
         """对单帧进行检测和跟踪"""
+        # 强制重置tracker每n帧以确保正确初始化
+        if not hasattr(self, '_frame_count'):
+            self._frame_count = 0
+            self.logger.info(f"初始化ByteTrack tracker，配置文件: /Users/harvest/project/mall_tracking/configs/bytetrack_custom.yaml")
+            
+        self._frame_count += 1
+        
+        # 每30帧重置一次tracker来强制重新初始化
+        if self._frame_count % 30 == 1:
+            persist = False  # 强制重启tracker
+            self.logger.info(f"重置ByteTrack tracker (帧 {self._frame_count})")
+        else:
+            persist = True
+        
         results = self.model.track(
             source=frame,
-            persist=True,
+            persist=persist,
             conf=self.conf,
             iou=self.iou,
             classes=self.target_classes,
-            tracker='bytetrack.yaml',
+            tracker='/Users/harvest/project/mall_tracking/configs/bytetrack_custom.yaml',
             verbose=False,
             device=self.device
         )
@@ -88,9 +102,19 @@ class YOLODetector:
         # 处理轨迹ID，如果没有则使用临时ID（从1000000开始）
         if results[0].boxes.id is not None:
             track_ids = results[0].boxes.id.int().cpu().tolist()
+            self.logger.info(f"✅ ByteTrack生成了真实ID: {track_ids} for {camera_id}, 置信度: {confs.tolist()}")
         else:
             # ByteTrack前几帧可能没有ID，使用临时ID（避免与真实ID冲突）
             track_ids = list(range(1000000, 1000000 + len(boxes)))
+            if len(boxes) > 0:
+                self.logger.warning(f"❌ ByteTrack没有生成ID，使用临时ID for {camera_id}, 检测数量: {len(boxes)}, 置信度: {confs.tolist()}")
+            
+            # 调试：检查results对象的详细信息
+            if len(boxes) > 0:
+                self.logger.debug(f"ByteTrack调试 {camera_id}: boxes.shape={boxes.shape}, conf.shape={confs.shape}, id存在={results[0].boxes.id is not None}")
+                if hasattr(results[0], 'track_id'):
+                    self.logger.debug(f"results[0].track_id: {results[0].track_id}")
+                self.logger.debug(f"results[0].boxes属性: {dir(results[0].boxes)}")
         
         tracks_list = []
         for i, track_id in enumerate(track_ids):
@@ -169,6 +193,7 @@ class PersonDetector:
                 camera_id = topic.split('.')[-1]
                 
                 frame_data = msgpack.loads(msg, raw=False)
+                # 使用帧数据中的时间戳，保持时间同步
                 timestamp = frame_data.get("timestamp", time.time())
                 frame_bytes = frame_data.get("frame")
                 
@@ -185,6 +210,8 @@ class PersonDetector:
 
                 # 始终发布消息，即使没有轨迹
                 if tracks_data:
+                    # 添加JPEG数据到tracks_data，避免Reid帧不匹配
+                    tracks_data["jpeg_bytes"] = frame_bytes
                     pub_topic = f"tracks.{camera_id}"
                     self.zmq_publisher.send_multipart([
                         pub_topic.encode('utf-8'),
