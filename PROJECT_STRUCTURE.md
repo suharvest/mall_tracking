@@ -55,17 +55,24 @@ mall_tracking/
 ├── 🧪 tests/                        # 测试框架
 │   ├── README.md                   # 测试文档说明
 │   ├── unit/                       # 单元测试
-│   │   └── test_fusion.py          # 融合模块测试
+│   │   ├── test_fusion.py          # 融合模块测试
+│   │   └── test_reid.py            # ReID模块测试
 │   ├── integration/                # 集成测试
 │   │   ├── test_core_pipeline.py   # 核心管道测试
 │   │   ├── test_zmq_communication.py # ZMQ通信测试
-│   │   └── test_full_pipeline.py   # 完整系统测试
-│   ├── standalone/                 # 独立测试脚本
-│   │   ├── test_detect_minimal.py  # 检测模块测试
-│   │   ├── test_reid_zmq.py        # ReID ZMQ测试
-│   │   └── test_api_reid_connection.py # API ReID连接测试
+│   │   ├── test_full_pipeline.py   # 完整系统测试
+│   │   └── test_zmq_*.py           # ZMQ调试和流测试
+│   ├── standalone/                 # 独立测试脚本 (50+个)
+│   │   ├── test_detect_*.py        # 检测模块测试
+│   │   ├── test_reid_*.py          # ReID各种测试 (15+个)
+│   │   ├── test_calib_refactor.py  # Calib重构验证
+│   │   ├── test_detect_refactor.py # Detect重构验证  
+│   │   ├── test_reid_refactor.py   # ReID重构验证
+│   │   ├── test_api_*.py           # API测试
+│   │   ├── check_*.py              # 系统检查工具
+│   │   └── test_*.py               # 其他功能测试
 │   └── performance/                # 性能测试
-│       └── benchmark.py            # 基准测试工具
+│       └── benchmark.py            # 基准测试工具(重构后)
 ├── 🐛 debug/                        # 调试工具
 │   ├── README.md                   # 调试文档说明
 │   ├── debug_spatial_association.py # 空间关联调试
@@ -166,11 +173,16 @@ python tests/unit/test_fusion.py
 python tests/integration/test_full_pipeline.py
 
 # 性能基准测试
-python tests/performance/benchmark.py
+python tests/performance/benchmark.py --module all --iterations 50
 
 # 独立模块测试
 python tests/standalone/test_detect_minimal.py
 python tests/standalone/test_reid_zmq.py
+
+# 重构验证测试
+python tests/standalone/test_detect_refactor.py
+python tests/standalone/test_reid_refactor.py  
+python tests/standalone/test_calib_refactor.py
 ```
 
 ### 调试工具

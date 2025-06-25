@@ -1,98 +1,47 @@
 #!/usr/bin/env python3
-"""测试WebSocket连接并监控消息"""
+"""测试WebSocket连接和数据"""
 
 import asyncio
-import json
 import websockets
-import signal
-import sys
+import json
+import time
 
-# 统计信息
-stats = {
-    "local_tracks_update": 0,
-    "world_trajectory_update": 0,
-    "analytics_update": 0,
-    "other": 0,
-    "total": 0
-}
-
-running = True
-
-def signal_handler(sig, frame):
-    global running
-    print("\n收到中断信号，正在退出...")
-    running = False
-    sys.exit(0)
-
-signal.signal(signal.SIGINT, signal_handler)
-
-async def monitor_websocket():
-    uri = "ws://localhost:8000/ws"
+async def test_websocket():
+    uri = "ws://127.0.0.1:8000/ws"
     
     try:
+        print(f"🔌 连接到: {uri}")
         async with websockets.connect(uri) as websocket:
-            print(f"✅ 已连接到 {uri}")
-            print("正在监听消息...\n")
+            print("✅ WebSocket连接成功")
             
-            while running:
+            # 发送心跳
+            await websocket.send(json.dumps({"type": "ping"}))
+            print("📤 发送心跳")
+            
+            # 监听消息
+            print("👂 监听消息...")
+            timeout_count = 0
+            
+            while timeout_count < 10:  # 最多等待10个超时周期
                 try:
-                    message = await asyncio.wait_for(websocket.recv(), timeout=1.0)
+                    message = await asyncio.wait_for(websocket.recv(), timeout=2.0)
                     data = json.loads(message)
+                    print(f"📨 收到消息: {data['type']}")
                     
-                    msg_type = data.get("type", "unknown")
-                    timestamp = data.get("timestamp", 0)
+                    if data['type'] == 'trajectory_update':
+                        positions = data.get('data', {}).get('positions', [])
+                        print(f"🗺️ 轨迹更新: {len(positions)} 个位置点")
+                        for pos in positions[:3]:  # 只显示前3个
+                            print(f"   - ID: {pos.get('global_id')}, 位置: ({pos.get('x', 0):.1f}, {pos.get('y', 0):.1f})")
                     
-                    stats["total"] += 1
+                    timeout_count = 0  # 重置超时计数
                     
-                    if msg_type == "local_tracks_update":
-                        stats["local_tracks_update"] += 1
-                        # 显示摄像头和轨迹数量
-                        tracks_data = data.get("data", {})
-                        camera_id = tracks_data.get("camera_id", "unknown")
-                        tracks = tracks_data.get("tracks", [])
-                        print(f"📹 local_tracks_update - 摄像头: {camera_id}, 轨迹数: {len(tracks)}")
-                        
-                    elif msg_type == "world_trajectory_update":
-                        stats["world_trajectory_update"] += 1
-                        # 显示轨迹数量
-                        traj_data = data.get("data", {})
-                        trajectories = traj_data.get("trajectories", {})
-                        print(f"🗺️  world_trajectory_update - 轨迹数: {len(trajectories)}")
-                        
-                    elif msg_type == "analytics_update":
-                        stats["analytics_update"] += 1
-                        print(f"📊 analytics_update")
-                        
-                    else:
-                        stats["other"] += 1
-                        print(f"❓ 未知消息类型: {msg_type}")
-                    
-                    # 每10条消息显示一次统计
-                    if stats["total"] % 10 == 0:
-                        print(f"\n📈 统计信息:")
-                        print(f"  - 总消息数: {stats['total']}")
-                        print(f"  - local_tracks_update: {stats['local_tracks_update']}")
-                        print(f"  - world_trajectory_update: {stats['world_trajectory_update']}")
-                        print(f"  - analytics_update: {stats['analytics_update']}")
-                        print(f"  - 其他: {stats['other']}\n")
-                        
                 except asyncio.TimeoutError:
-                    # 超时是正常的，继续等待
-                    continue
-                except json.JSONDecodeError as e:
-                    print(f"❌ JSON解析错误: {e}")
-                    continue
+                    timeout_count += 1
+                    print(f"⏰ 等待数据... ({timeout_count}/10)")
                     
-    except websockets.exceptions.ConnectionClosed:
-        print("❌ WebSocket连接已关闭")
     except Exception as e:
-        print(f"❌ 错误: {e}")
-
-async def main():
-    print("🚀 WebSocket消息监控器")
-    print("按 Ctrl+C 退出\n")
-    
-    await monitor_websocket()
+        print(f"❌ WebSocket连接失败: {e}")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(test_websocket())

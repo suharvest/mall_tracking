@@ -162,7 +162,7 @@ class ProjectionService:
         self.projectors: Dict[str, HomographyProjector] = {}
         
         self.zmq_context = zmq.Context()
-        self.subscriber = create_sub_socket(self.zmq_context, ["reid.", "tracks."])
+        self.subscriber = create_sub_socket(self.zmq_context, ["reid."])
         self.publisher = create_pub_socket(self.zmq_context)
         
         self.running = False
@@ -230,14 +230,13 @@ class ProjectionService:
                         
                         raw_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
                         
-                        # 根据主题类型处理数据
+                        # 根据主题类型处理数据 (现在只处理reid)
                         if topic_str.startswith("reid."):
                             self.logger.info(f"投影模块收到ReID数据: {topic_str}, 数据keys: {list(raw_data.keys())}")
                             projected_detections = self._transform_reid_data(camera_id, raw_data)
-                        elif topic_str.startswith("tracks."):
-                            self.logger.info(f"投影模块收到Tracks数据: {topic_str}, 数据keys: {list(raw_data.keys())}")
-                            projected_detections = self._transform_tracks_data(camera_id, raw_data)
                         else:
+                            # 理论上不应该再收到其他类型的消息
+                            self.logger.warning(f"收到非预期的topic: {topic_str}, 已忽略。")
                             continue
                         
                         if projected_detections:
@@ -277,36 +276,6 @@ class ProjectionService:
                 camera_id=camera_id,
                 local_track_id=track.get("local_track_id", -1),
                 global_id=track.get("global_id", -1),  # 现在有global_id了
-                bbox=tuple(bbox),
-                world_position=world_pos,
-                confidence=track.get("confidence", 0.0),
-                timestamp=track.get("timestamp", time.time())
-            ))
-        return transformed_list
-    
-    def _transform_tracks_data(self, camera_id: str, raw_data: Dict[str, Any]) -> List[ProjectedDetection]:
-        """将原始tracks数据转换为带有世界坐标的投影数据"""
-        projector = self.projectors[camera_id]
-        transformed_list = []
-        
-        # 原始tracks数据格式
-        tracks = raw_data.get("tracks", [])
-        
-        for track in tracks:
-            self.stats['total_detections_processed'] += 1
-            bbox = track.get("bbox")
-            if not bbox:
-                continue
-
-            world_pos = projector.project_bottom_center(tuple(bbox))
-            if world_pos is None:
-                continue
-
-            self.stats['successful_projections'] += 1
-            transformed_list.append(ProjectedDetection(
-                camera_id=camera_id,
-                local_track_id=track.get("track_id", -1),
-                global_id=track.get("track_id", -1),  # tracks阶段还没有global_id
                 bbox=tuple(bbox),
                 world_position=world_pos,
                 confidence=track.get("confidence", 0.0),

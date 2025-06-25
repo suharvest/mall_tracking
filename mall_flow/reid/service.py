@@ -636,8 +636,8 @@ class ReIDService:
         
         # ZMQ
         self.zmq_context = zmq.Context()
-        # 订阅 tracks 和 frames 主题
-        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["tracks.", "frames."], conflate=True)
+        # 关键修复: 只订阅处理完成的轨迹数据
+        self.zmq_subscriber = create_sub_socket(self.zmq_context, ["tracks."], conflate=True)
         # 发布 reid 结果
         self.zmq_publisher = create_pub_socket(self.zmq_context)
         
@@ -650,9 +650,7 @@ class ReIDService:
         self.last_memory_cleanup = time.time()
         self.memory_cleanup_interval = 300  # 5分钟清理一次
         
-        # 帧缓存 - 增加容量以应对延迟
-        self.frame_cache: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
-        self.cache_timestamps: Dict[str, float] = {}
+        # 移除帧缓存: 不再需要，从根源解决延迟和ID不稳定的问题
         
         self.stats_thread: Optional[threading.Thread] = None
         self.stats = {}
@@ -683,16 +681,9 @@ class ReIDService:
             # 强制垃圾回收
             gc.collect()
             
-            # 清理过期的帧缓存
-            current_time = time.time()
-            for camera_id in list(self.frame_cache.keys()):
-                if current_time - self.cache_timestamps.get(camera_id, 0) > 60:  # 1分钟过期
-                    if camera_id in self.frame_cache:
-                        self.frame_cache[camera_id].clear()
-                    if camera_id in self.cache_timestamps:
-                        del self.cache_timestamps[camera_id]
+            # 不再需要清理帧缓存
             
-            self.last_memory_cleanup = current_time
+            self.last_memory_cleanup = time.time()
             self.logger.debug("内存清理完成")
             
         except Exception as e:
@@ -747,26 +738,6 @@ class ReIDService:
         
         self.logger.info("ReID服务已停止")
     
-    def _find_matching_frame_jpeg(self, camera_id: str, track_timestamp: float) -> Optional[bytes]:
-        """在缓存中查找与轨迹时间戳最匹配的帧的JPEG数据"""
-        best_match = None
-        # 减小时间差窗口，提高匹配精度
-        max_time_diff = 0.1  # 100ms
-        min_diff = max_time_diff
-
-        # 从最近的帧开始向前搜索
-        cache = self.frame_cache[camera_id]
-        for frame_data in reversed(cache):
-            diff = abs(frame_data['timestamp'] - track_timestamp)
-            if diff < min_diff:
-                min_diff = diff
-                best_match = frame_data
-            # 假设时间戳是大致单调的，当差异开始变大时可以提前停止
-            elif diff > min_diff and min_diff < max_time_diff:
-                break
-        
-        return best_match.get("frame") if best_match else None
-
     def _processing_loop(self) -> None:
         """主处理循环 - 带内存保护和错误恢复"""
         self.logger.info("启动ReID处理循环...")
@@ -805,78 +776,63 @@ class ReIDService:
                     self.logger.error(f"消息解析失败: {e}")
                     continue
 
-                # --- 关键修复：区分帧消息和轨迹消息 ---
-                if topic_str.startswith("frames."):
-                    # 这是一个帧消息，将其缓存
-                    self.frame_cache[camera_id].append(data)
-                    self.cache_timestamps[camera_id] = time.time()
-                    self.logger.debug(f"缓存帧: cam={camera_id}, 缓存大小={len(self.frame_cache[camera_id])}, 时间戳={data.get('timestamp')}")
+                # --- 关键重构：直接处理包含图像的轨迹消息 ---
+                if not topic_str.startswith("tracks."):
+                    self.logger.warning(f"收到非预期的topic: {topic_str}")
+                    continue
 
-                elif topic_str.startswith("tracks."):
-                    # 这是一个轨迹消息，进行处理
-                    timestamp = data.get("timestamp", time.time())
-                    tracks = data.get("tracks", [])
+                # 这是一个轨迹消息，进行处理
+                timestamp = data.get("timestamp", time.time())
+                tracks = data.get("tracks", [])
+                
+                # 直接从消息中获取JPEG数据
+                jpeg_data = data.get("jpeg_bytes")
+                
+                if not jpeg_data:
+                    self.logger.warning(f"轨迹消息中缺少'jpeg_bytes'数据，跳过: cam={camera_id}")
+                    continue
+
+                processed_tracks = []
+                for track_dict in tracks:
+                    # 将帧数据临时添加到dict中，供下游函数使用
+                    track_dict['jpeg_data'] = jpeg_data
+                    self.logger.debug(f"处理轨迹: cam={camera_id}, id={track_dict.get('local_track_id')}")
+                    global_id = self._process_track(camera_id, track_dict, timestamp)
                     
-                    # 优先使用消息中的JPEG数据（如果有）
-                    jpeg_data = data.get("jpeg_bytes")
-                    
-                    if not jpeg_data:
-                        # 如果消息中没有JPEG数据，尝试从缓存匹配
-                        jpeg_data = self._find_matching_frame_jpeg(camera_id, timestamp)
-                        
-                        if not jpeg_data:
-                            # 临时修复：如果没有精确匹配，使用最新的帧
-                            cache = self.frame_cache[camera_id]
-                            if cache:
-                                jpeg_data = cache[-1].get("frame")
-                                if jpeg_data:
-                                    self.logger.debug(f"使用最新帧替代匹配帧: cam={camera_id}")
-                            
-                            if not jpeg_data:
-                                self.logger.warning(f"缓存中无可用帧: cam={camera_id}, 缓存大小={len(cache)}")
-                                continue
+                    # 清理临时数据
+                    del track_dict['jpeg_data']
 
-                    processed_tracks = []
-                    for track_dict in tracks:
-                        # 将帧数据临时添加到dict中，供下游函数使用
-                        track_dict['jpeg_data'] = jpeg_data
-                        self.logger.debug(f"处理轨迹: cam={camera_id}, id={track_dict.get('local_track_id')}")
-                        global_id = self._process_track(camera_id, track_dict, timestamp)
-                        
-                        # 清理临时数据
-                        del track_dict['jpeg_data']
-
-                        if global_id is not None:
-                            track_dict["global_id"] = global_id
-                            processed_tracks.append(track_dict)
-                            self.logger.debug(f"轨迹处理成功: 本地ID={track_dict.get('local_track_id')} -> 全局ID={global_id}")
+                    if global_id is not None:
+                        track_dict["global_id"] = global_id
+                        processed_tracks.append(track_dict)
+                        self.logger.debug(f"轨迹处理成功: 本地ID={track_dict.get('local_track_id')} -> 全局ID={global_id}")
+                    else:
+                        self.logger.warning(f"轨迹处理失败: cam={camera_id}, local_id={track_dict.get('local_track_id')}")
+                
+                if processed_tracks:
+                    # 按global_id去重，保留最高置信度的轨迹
+                    deduplicated_tracks = {}
+                    for track in processed_tracks:
+                        global_id = track["global_id"]
+                        if global_id not in deduplicated_tracks:
+                            deduplicated_tracks[global_id] = track
                         else:
-                            self.logger.warning(f"轨迹处理失败: cam={camera_id}, local_id={track_dict.get('local_track_id')}")
-                    
-                    if processed_tracks:
-                        # 按global_id去重，保留最高置信度的轨迹
-                        deduplicated_tracks = {}
-                        for track in processed_tracks:
-                            global_id = track["global_id"]
-                            if global_id not in deduplicated_tracks:
+                            # 保留置信度更高的轨迹
+                            existing_confidence = deduplicated_tracks[global_id].get("confidence", 0)
+                            new_confidence = track.get("confidence", 0)
+                            if new_confidence > existing_confidence:
+                                self.logger.debug(f"替换重复global_id {global_id}: 本地ID {deduplicated_tracks[global_id].get('local_track_id')} -> {track.get('local_track_id')} (置信度: {existing_confidence:.3f} -> {new_confidence:.3f})")
                                 deduplicated_tracks[global_id] = track
                             else:
-                                # 保留置信度更高的轨迹
-                                existing_confidence = deduplicated_tracks[global_id].get("confidence", 0)
-                                new_confidence = track.get("confidence", 0)
-                                if new_confidence > existing_confidence:
-                                    self.logger.debug(f"替换重复global_id {global_id}: 本地ID {deduplicated_tracks[global_id].get('local_track_id')} -> {track.get('local_track_id')} (置信度: {existing_confidence:.3f} -> {new_confidence:.3f})")
-                                    deduplicated_tracks[global_id] = track
-                                else:
-                                    self.logger.debug(f"保留重复global_id {global_id}: 本地ID {track.get('local_track_id')} 被丢弃，置信度较低 ({new_confidence:.3f} < {existing_confidence:.3f})")
-                        
-                        final_tracks = list(deduplicated_tracks.values())
-                        self.logger.debug(f"去重前: {len(processed_tracks)} 轨迹，去重后: {len(final_tracks)} 轨迹")
-                        
-                        # 传递帧尺寸信息
-                        frame_width = data.get("frame_width", 1920)
-                        frame_height = data.get("frame_height", 1080)
-                        self._publish_global_tracks(camera_id, final_tracks, timestamp, frame_width, frame_height)
+                                self.logger.debug(f"保留重复global_id {global_id}: 本地ID {track.get('local_track_id')} 被丢弃，置信度较低 ({new_confidence:.3f} < {existing_confidence:.3f})")
+                    
+                    final_tracks = list(deduplicated_tracks.values())
+                    self.logger.debug(f"去重前: {len(processed_tracks)} 轨迹，去重后: {len(final_tracks)} 轨迹")
+                    
+                    # 传递帧尺寸信息
+                    frame_width = data.get("frame_width", 1920)
+                    frame_height = data.get("frame_height", 1080)
+                    self._publish_global_tracks(camera_id, final_tracks, timestamp, frame_width, frame_height)
 
             except zmq.Again:
                 # 接收超时，继续下一次循环
@@ -924,6 +880,12 @@ class ReIDService:
 
         if local_track_id is None or bbox is None or jpeg_data is None:
             self.logger.warning(f"轨迹数据不完整，跳过: local_id={local_track_id}, bbox={bbox is not None}, jpeg={jpeg_data is not None}")
+            return None
+
+        # --- 关键修复：在特征提取前增加严格的bbox验证 ---
+        x1, y1, x2, y2 = bbox
+        if (x2 - x1) < 5 or (y2 - y1) < 10:
+            self.logger.warning(f"检测框尺寸过小，跳过: {(x2-x1)}x{(y2-y1)} for track {local_track_id}")
             return None
 
         # 2. 提取特征 - 增加异常保护
@@ -992,18 +954,13 @@ class ReIDService:
                 # 清理过期轨迹
                 self.global_tracker.cleanup_old_tracks()
                 
-                # 清理过期帧缓存
-                current_time = time.time()
-                expired_cameras = []
-                for camera_id, timestamp in self.cache_timestamps.items():
-                    if current_time - timestamp > 30.0:  # 30秒过期
-                        expired_cameras.append(camera_id)
+                # 不再需要清理帧缓存
+                # current_time = time.time()
+                # expired_cameras = []
+                # for camera_id, timestamp in self.cache_timestamps.items():
+                #     if current_time - timestamp > 30.0:  # 30秒过期
+                #         expired_cameras.append(camera_id)
                 
-                for camera_id in expired_cameras:
-                    if camera_id in self.frame_cache:
-                        del self.frame_cache[camera_id]
-                    if camera_id in self.cache_timestamps:
-                        del self.cache_timestamps[camera_id]
                 
             except Exception as e:
                 self.logger.error(f"清理异常: {e}")
@@ -1013,7 +970,6 @@ class ReIDService:
         return {
             **self.global_tracker.get_stats(),
             **self.faiss_index.get_stats(),
-            "cached_frames": len(self.frame_cache),
             **self.stats
         }
 

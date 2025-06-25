@@ -24,6 +24,7 @@ mall_flow/utils/__pycache__/__init__.cpython-312.pyc
 *.pyc
 __pycache__/
 /logs/*
+/debug/logs/*
 !/logs/.gitkeep
 *.avi
 *.jpg

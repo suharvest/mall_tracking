@@ -15,12 +15,16 @@ tests/
 │   ├── test_zmq_debug.py       # ZMQ调试工具
 │   └── test_zmq_flow.py        # ZMQ消息流测试
 ├── standalone/                  # 独立测试脚本
-│   ├── test_detect_minimal.py  # 检测模块最小测试
+│   ├── test_detect_*.py        # 检测模块测试
 │   ├── test_reid_*.py          # ReID各种测试脚本
 │   ├── test_api_*.py           # API相关测试
+│   ├── test_calib_refactor.py  # Calib模块重构测试
+│   ├── test_detect_refactor.py # Detect模块重构测试
+│   ├── test_reid_refactor.py   # ReID模块重构测试
 │   ├── check_*.py              # 系统检查脚本
 │   └── test_*.py               # 其他独立测试
-└── performance/                 # 性能测试 (预留)
+└── performance/                 # 性能测试
+    └── benchmark.py            # 基准测试工具
 ```
 
 ## 测试类型说明
@@ -35,10 +39,14 @@ tests/
 - **test_zmq_*.py**: ZMQ通信架构的各种测试
 
 ### 3. 独立测试 (standalone/)
-- **test_detect_minimal.py**: 验证YOLO检测模块基本功能
-- **test_reid_*.py**: ReID模块的各种专项测试
+- **test_detect_*.py**: 检测模块各种测试，包括重构验证
+- **test_reid_*.py**: ReID模块的各种专项测试，包括重构验证
+- **test_calib_refactor.py**: Calib模块重构后的功能验证
 - **test_api_*.py**: API网关和WebSocket测试
 - **check_*.py**: 系统状态检查工具
+
+### 4. 性能测试 (performance/)
+- **benchmark.py**: 系统性能基准测试工具，支持单模块和端到端测试
 
 ## 使用方法
 
@@ -61,6 +69,22 @@ python tests/standalone/test_reid_zmq.py
 
 # API连接测试
 python tests/standalone/test_api_reid_connection.py
+
+# 重构验证测试
+python tests/standalone/test_detect_refactor.py
+python tests/standalone/test_reid_refactor.py
+python tests/standalone/test_calib_refactor.py
+```
+
+### 性能测试
+```bash
+# 基准测试 - 所有模块
+python tests/performance/benchmark.py --module all --iterations 50
+
+# 基准测试 - 单个模块
+python tests/performance/benchmark.py --module detect --iterations 30
+python tests/performance/benchmark.py --module reid --iterations 30
+python tests/performance/benchmark.py --module projection --iterations 30
 ```
 
 ### 完整系统测试

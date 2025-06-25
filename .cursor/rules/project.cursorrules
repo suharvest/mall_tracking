@@ -1,0 +1,4 @@
+1、project use uv to manage the python project，so use：
+    uv run  to  run the project
+    uv add to add dependency
+2、after finish the code,remember to run the code to ensure it is correct

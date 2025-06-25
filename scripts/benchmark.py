@@ -17,9 +17,9 @@ from pathlib import Path
 # 添加项目路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from mall_flow.detect.yolo import YOLODetector, Detection
-from mall_flow.track.bytetrack import ByteTracker
+from mall_flow.detect.yolo import YOLODetector, PersonDetector
 from mall_flow.reid.service import FeatureExtractor
+from mall_flow.calib.project import HomographyProjector
 from mall_flow.utils import get_logger, Timer
 
 
@@ -35,8 +35,8 @@ class BenchmarkRunner:
         
         # 初始化组件
         self.detector = None
-        self.tracker = None
         self.reid_extractor = None
+        self.projector = None
     
     def _create_test_images(self, count: int = 100) -> List[np.ndarray]:
         """创建测试图像"""
@@ -64,14 +64,19 @@ class BenchmarkRunner:
         """基准测试目标检测"""
         self.logger.info(f"开始检测基准测试，迭代次数: {iterations}")
         
-        # 初始化检测器
-        self.detector = YOLODetector("yolov8n.pt")
-        self.detector.load_model()  # 加载模型
+        # 初始化检测器 (现在包含ByteTrack)
+        self.detector = YOLODetector(
+            model_name="yolov8n.pt",
+            device=torch.device("cpu"),
+            confidence_threshold=0.4,
+            iou_threshold=0.45,
+            target_classes=[0]
+        )
         
         # 预热
         for _ in range(5):
             test_img = self.test_images[0]
-            detections = self.detector.detect(test_img)
+            tracks = self.detector.track(test_img)
         
         # 基准测试
         times = []
@@ -84,9 +89,9 @@ class BenchmarkRunner:
             process = psutil.Process()
             mem_before = process.memory_info().rss / 1024 / 1024  # MB
             
-            # 计时检测
+            # 计时检测+跟踪 (重构后合并了)
             with Timer() as timer:
-                detections = self.detector.detect(test_img)
+                tracks = self.detector.track(test_img)
             
             times.append(timer.elapsed_ms)
             
@@ -111,100 +116,112 @@ class BenchmarkRunner:
         self.logger.info(f"检测基准测试完成: {results}")
         return results
     
-    async def benchmark_tracking(self, iterations: int = 100) -> Dict[str, float]:
-        """基准测试目标追踪"""
-        self.logger.info(f"开始追踪基准测试，迭代次数: {iterations}")
+    async def benchmark_projection(self, iterations: int = 100) -> Dict[str, float]:
+        """基准测试坐标投影"""
+        self.logger.info(f"开始投影基准测试，迭代次数: {iterations}")
         
-        # 初始化追踪器
-        self.tracker = ByteTracker("benchmark")
+        # 初始化投影器
+        self.projector = HomographyProjector("test_cam", "configs/homography/HallWide_h.json")
         
-        # 模拟检测结果
-        def create_mock_detections(frame_idx: int):
-            num_detections = np.random.randint(0, 8)
-            detections = []
-            
-            for i in range(num_detections):
-                # 随机位置和大小
-                x1 = np.random.randint(0, 1100)
-                y1 = np.random.randint(0, 600)
-                x2 = x1 + np.random.randint(50, 150)
-                y2 = y1 + np.random.randint(100, 220)
-                
-                detection = Detection(
-                    bbox=(float(x1), float(y1), float(x2), float(y2)),
-                    confidence=float(np.random.uniform(0.3, 0.9)),
-                    class_id=0,  # person
-                    class_name="person"
-                )
-                detections.append(detection)
-            
-            return detections
+        # 创建测试边界框
+        test_bboxes = []
+        for _ in range(iterations):
+            x1 = np.random.randint(0, 1000)
+            y1 = np.random.randint(0, 600)
+            x2 = x1 + np.random.randint(50, 150)
+            y2 = y1 + np.random.randint(100, 220)
+            test_bboxes.append((float(x1), float(y1), float(x2), float(y2)))
         
         # 基准测试
         times = []
         
         for i in range(iterations):
-            detections = create_mock_detections(i)
+            bbox = test_bboxes[i]
             
             with Timer() as timer:
-                tracks = self.tracker.update(detections, timestamp=time.time(), frame_number=i)
+                world_pos = self.projector.project_bottom_center(bbox)
             
             times.append(timer.elapsed_ms)
             
             if (i + 1) % 20 == 0:
                 avg_time = statistics.mean(times[-20:])
-                self.logger.info(f"追踪进度: {i+1}/{iterations}, 平均耗时: {avg_time:.2f}ms")
+                self.logger.info(f"投影进度: {i+1}/{iterations}, 平均耗时: {avg_time:.2f}ms")
         
         results = {
-            "trk_ms_mean": statistics.mean(times),
-            "trk_ms_median": statistics.median(times),
-            "trk_ms_std": statistics.stdev(times) if len(times) > 1 else 0,
-            "trk_ms_min": min(times),
-            "trk_ms_max": max(times),
+            "proj_ms_mean": statistics.mean(times),
+            "proj_ms_median": statistics.median(times),
+            "proj_ms_std": statistics.stdev(times) if len(times) > 1 else 0,
+            "proj_ms_min": min(times),
+            "proj_ms_max": max(times),
             "fps": 1000.0 / statistics.mean(times)
         }
         
-        self.logger.info(f"追踪基准测试完成: {results}")
+        self.logger.info(f"投影基准测试完成: {results}")
         return results
     
     async def benchmark_reid(self, iterations: int = 100) -> Dict[str, float]:
-        """基准测试重识别"""
+        """基准测试重识别 (包含JPEG解码)"""
         self.logger.info(f"开始重识别基准测试，迭代次数: {iterations}")
         
         # 初始化重识别
         self.reid_extractor = FeatureExtractor()
         
-        # 创建测试人体区域
-        test_crops = []
+        # 创建测试tracks消息（包含JPEG数据）
+        test_messages = []
         for _ in range(iterations):
-            # 创建64x128的人体区域
-            crop = np.random.randint(0, 255, (128, 64, 3), dtype=np.uint8)
-            test_crops.append(crop)
+            # 创建测试图像
+            test_img = np.random.randint(0, 255, (720, 1280, 3), dtype=np.uint8)
+            _, jpeg_bytes = cv2.imencode('.jpg', test_img)
+            
+            # 创建模拟tracks消息
+            tracks_msg = {
+                "camera_id": "test_cam",
+                "timestamp": time.time(),
+                "tracks": [{
+                    "local_track_id": 1,
+                    "bbox": (100, 200, 200, 400),
+                    "confidence": 0.8
+                }],
+                "jpeg_bytes": jpeg_bytes.tobytes()
+            }
+            test_messages.append(tracks_msg)
         
         # 预热
         for _ in range(5):
-            # 模拟边界框
-            h, w = test_crops[0].shape[:2]
-            bbox = (0, 0, w, h)
-            self.reid_extractor.extract_from_bbox(test_crops[0], bbox)
+            msg = test_messages[0]
+            frame = cv2.imdecode(np.frombuffer(msg["jpeg_bytes"], np.uint8), cv2.IMREAD_COLOR)
+            track = msg["tracks"][0]
+            bbox = track["bbox"]
+            self.reid_extractor.extract_from_bbox(frame, bbox)
         
         # 基准测试
         times = []
+        decode_times = []
+        extract_times = []
         
         for i in range(iterations):
-            crop = test_crops[i]
-            # 模拟边界框
-            h, w = crop.shape[:2]
-            bbox = (0, 0, w, h)
+            msg = test_messages[i]
             
-            with Timer() as timer:
-                features = self.reid_extractor.extract_from_bbox(crop, bbox)
+            with Timer() as total_timer:
+                # 1. JPEG解码
+                with Timer() as decode_timer:
+                    frame = cv2.imdecode(np.frombuffer(msg["jpeg_bytes"], np.uint8), cv2.IMREAD_COLOR)
+                decode_times.append(decode_timer.elapsed_ms)
+                
+                # 2. 特征提取
+                track = msg["tracks"][0]
+                bbox = track["bbox"]
+                with Timer() as extract_timer:
+                    features = self.reid_extractor.extract_from_bbox(frame, bbox)
+                extract_times.append(extract_timer.elapsed_ms)
             
-            times.append(timer.elapsed_ms)
+            times.append(total_timer.elapsed_ms)
             
             if (i + 1) % 20 == 0:
                 avg_time = statistics.mean(times[-20:])
-                self.logger.info(f"重识别进度: {i+1}/{iterations}, 平均耗时: {avg_time:.2f}ms")
+                avg_decode = statistics.mean(decode_times[-20:])
+                avg_extract = statistics.mean(extract_times[-20:])
+                self.logger.info(f"重识别进度: {i+1}/{iterations}, 总耗时: {avg_time:.2f}ms (解码: {avg_decode:.2f}ms, 提取: {avg_extract:.2f}ms)")
         
         results = {
             "reid_ms_mean": statistics.mean(times),
@@ -212,6 +229,8 @@ class BenchmarkRunner:
             "reid_ms_std": statistics.stdev(times) if len(times) > 1 else 0,
             "reid_ms_min": min(times),
             "reid_ms_max": max(times),
+            "decode_ms_mean": statistics.mean(decode_times),
+            "extract_ms_mean": statistics.mean(extract_times),
             "fps": 1000.0 / statistics.mean(times)
         }
         
@@ -224,16 +243,21 @@ class BenchmarkRunner:
         
         # 初始化所有组件
         if not self.detector:
-            self.detector = YOLODetector("yolov8n.pt")
-            self.detector.load_model()
-        if not self.tracker:
-            self.tracker = ByteTracker("benchmark")
+            self.detector = YOLODetector(
+                model_name="yolov8n.pt",
+                device=torch.device("cpu"),
+                confidence_threshold=0.4,
+                iou_threshold=0.45,
+                target_classes=[0]
+            )
         if not self.reid_extractor:
             self.reid_extractor = FeatureExtractor()
+        if not self.projector:
+            self.projector = HomographyProjector("test_cam", "configs/homography/HallWide_h.json")
         
         # 基准测试
         e2e_times = []
-        stage_times = {"detect": [], "track": [], "reid": []}
+        stage_times = {"detect_track": [], "reid": [], "projection": []}
         
         for i in range(iterations):
             test_img = self.test_images[i % len(self.test_images)]
@@ -241,29 +265,38 @@ class BenchmarkRunner:
             # 端到端计时
             with Timer() as e2e_timer:
                 
-                # 检测阶段
+                # 检测+跟踪阶段 (重构后合并)
                 with Timer() as det_timer:
-                    detections = self.detector.detect(test_img)
-                stage_times["detect"].append(det_timer.elapsed_ms)
+                    tracks_result = self.detector.track(test_img)
+                    # 模拟extract_tracks方法
+                    tracks_data = self.detector.extract_tracks(
+                        tracks_result, "test_cam", time.time(), 
+                        test_img.shape[1], test_img.shape[0]
+                    )
+                stage_times["detect_track"].append(det_timer.elapsed_ms)
                 
-                # 追踪阶段
-                with Timer() as trk_timer:
-                    tracks = self.tracker.update(detections, timestamp=time.time(), frame_number=i)
-                stage_times["track"].append(trk_timer.elapsed_ms)
-                
-                # 重识别阶段（仅处理部分轨迹）
+                # 重识别阶段
                 reid_time = 0
+                tracks = tracks_data.get("tracks", [])
                 if tracks:
                     for track in tracks[:2]:  # 最多处理2个轨迹
-                        if hasattr(track, 'bbox') and track.bbox:
-                            x1, y1, x2, y2 = track.bbox
-                            crop = test_img[int(y1):int(y2), int(x1):int(x2)]
-                            if crop.size > 0:
-                                with Timer() as reid_timer:
-                                    features = self.reid_extractor.extract_from_bbox(crop, (0, 0, crop.shape[1], crop.shape[0]))
-                                reid_time += reid_timer.elapsed_ms
-                
+                        bbox = track["bbox"]
+                        x1, y1, x2, y2 = bbox
+                        if x2 > x1 and y2 > y1:  # 有效边界框
+                            with Timer() as reid_timer:
+                                features = self.reid_extractor.extract_from_bbox(test_img, bbox)
+                            reid_time += reid_timer.elapsed_ms
                 stage_times["reid"].append(reid_time)
+                
+                # 投影阶段
+                projection_time = 0
+                if tracks:
+                    for track in tracks[:2]:
+                        bbox = track["bbox"]
+                        with Timer() as proj_timer:
+                            world_pos = self.projector.project_bottom_center(bbox)
+                        projection_time += proj_timer.elapsed_ms
+                stage_times["projection"].append(projection_time)
             
             e2e_times.append(e2e_timer.elapsed_ms)
             
@@ -278,9 +311,9 @@ class BenchmarkRunner:
             "end2end_ms_min": min(e2e_times),
             "end2end_ms_max": max(e2e_times),
             "end2end_fps": 1000.0 / statistics.mean(e2e_times),
-            "stage_detect_ms": statistics.mean(stage_times["detect"]),
-            "stage_track_ms": statistics.mean(stage_times["track"]),
-            "stage_reid_ms": statistics.mean(stage_times["reid"])
+            "stage_detect_track_ms": statistics.mean(stage_times["detect_track"]),
+            "stage_reid_ms": statistics.mean(stage_times["reid"]),
+            "stage_projection_ms": statistics.mean(stage_times["projection"])
         }
         
         self.logger.info(f"端到端基准测试完成: {results}")
@@ -316,7 +349,7 @@ class BenchmarkRunner:
         try:
             # 单模块测试
             results["detection"] = await self.benchmark_detection(iterations)
-            results["tracking"] = await self.benchmark_tracking(iterations)
+            results["projection"] = await self.benchmark_projection(iterations)
             results["reid"] = await self.benchmark_reid(iterations)
             
             # 端到端测试
@@ -334,7 +367,7 @@ async def main():
     parser = argparse.ArgumentParser(description="Mall Flow 性能基准测试")
     parser.add_argument("--iterations", type=int, default=100, help="测试迭代次数")
     parser.add_argument("--output", help="结果输出文件")
-    parser.add_argument("--module", choices=["detect", "track", "reid", "e2e", "all"], 
+    parser.add_argument("--module", choices=["detect", "projection", "reid", "e2e", "all"], 
                        default="all", help="测试模块")
     
     args = parser.parse_args()
@@ -352,8 +385,8 @@ async def main():
         results = await runner.run_all_benchmarks(args.iterations)
     elif args.module == "detect":
         results = {"detection": await runner.benchmark_detection(args.iterations)}
-    elif args.module == "track":
-        results = {"tracking": await runner.benchmark_tracking(args.iterations)}
+    elif args.module == "projection":
+        results = {"projection": await runner.benchmark_projection(args.iterations)}
     elif args.module == "reid":
         results = {"reid": await runner.benchmark_reid(args.iterations)}
     elif args.module == "e2e":
