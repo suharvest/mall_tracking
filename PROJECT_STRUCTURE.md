@@ -52,17 +52,33 @@ mall_tracking/
 │       ├── PF_h.json               # CITIC-PF摄像头
 │       ├── Showroom_h.json         # CITIC-Showroom摄像头
 │       └── *.json                  # 其他摄像头标定文件
-├── 🧪 tests/                        # 测试目录
+├── 🧪 tests/                        # 测试框架
+│   ├── README.md                   # 测试文档说明
 │   ├── unit/                       # 单元测试
 │   │   └── test_fusion.py          # 融合模块测试
 │   ├── integration/                # 集成测试
 │   │   ├── test_core_pipeline.py   # 核心管道测试
-│   │   └── test_zmq_*.py           # ZMQ通信测试
+│   │   ├── test_zmq_communication.py # ZMQ通信测试
+│   │   └── test_full_pipeline.py   # 完整系统测试
+│   ├── standalone/                 # 独立测试脚本
+│   │   ├── test_detect_minimal.py  # 检测模块测试
+│   │   ├── test_reid_zmq.py        # ReID ZMQ测试
+│   │   └── test_api_reid_connection.py # API ReID连接测试
 │   └── performance/                # 性能测试
-├── 🐛 debug/                        # 调试脚本与日志
+│       └── benchmark.py            # 基准测试工具
+├── 🐛 debug/                        # 调试工具
+│   ├── README.md                   # 调试文档说明
 │   ├── debug_spatial_association.py # 空间关联调试
-│   ├── debug_zmq*.py               # ZMQ通信调试
-│   └── *.log                       # 调试日志文件
+│   ├── debug_zmq.py                # ZMQ消息监听
+│   ├── debug_zmq_messages.py       # ZMQ消息详细调试
+│   ├── debug_reid_detailed.py      # ReID详细调试
+│   ├── debug_reid_crash.py         # ReID崩溃调试
+│   ├── debug_detection.py          # 检测模块调试
+│   ├── debug_detection_loop.py     # 检测循环调试
+│   ├── monitor_frontend.py         # 前端监控
+│   ├── monitor_id_stability.py     # ID稳定性监控
+│   └── logs/                       # 调试日志存档
+│       └── *.log                   # 历史调试日志
 ├── 📋 logs/                         # 系统日志(按日期归档)
 │   └── YYYY-MM-DD/                 # 日期目录
 │       └── mall_flow.log           # 系统日志
@@ -136,20 +152,41 @@ python watchdog.py       # 生产环境(带监控)
 7. python -m mall_flow.api.main            # Web API
 ```
 
-## 🧪 测试运行
+## 🧪 测试与调试
 
+### 测试运行
 ```bash
+# 核心管道测试 (推荐首次运行)
+python tests/integration/test_core_pipeline.py
+
 # 单元测试
 python tests/unit/test_fusion.py
 
-# 集成测试  
-python tests/integration/test_core_pipeline.py
+# 完整系统测试
+python tests/integration/test_full_pipeline.py
 
-# 空间关联调试
-python debug/debug_spatial_association.py
+# 性能基准测试
+python tests/performance/benchmark.py
 
+# 独立模块测试
+python tests/standalone/test_detect_minimal.py
+python tests/standalone/test_reid_zmq.py
+```
+
+### 调试工具
+```bash
 # ZMQ通信调试
-python debug/debug_zmq.py
+python debug/debug_zmq.py                    # 消息流监听
+python debug/debug_zmq_messages.py          # 详细消息分析
+
+# 模块调试
+python debug/debug_reid_detailed.py         # ReID模块详细调试
+python debug/debug_detection.py             # 检测模块调试
+python debug/debug_spatial_association.py   # 空间关联调试
+
+# 系统监控
+python debug/monitor_frontend.py            # 前端状态监控
+python debug/monitor_id_stability.py        # ID稳定性监控
 ```
 
 ## 📊 性能指标
@@ -172,11 +209,15 @@ python debug/debug_zmq.py
 1. **空间关联bug**: Hungarian算法自匹配 → `np.fill_diagonal(cost_matrix, 1e6)`
 2. **时空约束警告**: 同时刻观测处理 → 区分`dt < 0`和`dt == 0`
 3. **项目结构整理**: 文件分类 → tests/, debug/, logs/目录规范
+4. **测试脚本路径修复**: 动态项目根目录计算，解决import错误
+5. **文档更新**: 反映前端轮询和当前性能指标
 
 ## 📈 开发进度
 
 - ✅ **核心架构** (100%) - ZMQ通信,检测追踪,Web API
 - ✅ **多摄像头融合** (100%) - 空间关联,位置融合,时空约束  
-- 🔄 **重识别优化** (80%) - 特征提取完成,相似度匹配优化中
-- 📋 **前端地图** (0%) - 2D楼层图可视化待开发
-- 📋 **高级分析** (0%) - 热图,驻留检测待开发
+- ✅ **重识别系统** (100%) - CNN特征提取,Faiss索引,全局ID分配
+- ✅ **前端地图可视化** (100%) - 楼层平面图,实时轨迹,摄像头视野
+- ✅ **系统稳定性** (100%) - 内存保护,错误恢复,Watchdog监控
+- ✅ **测试框架** (100%) - 单元测试,集成测试,调试工具
+- 📋 **高级分析** (0%) - 热图生成,驻留检测,行为分析

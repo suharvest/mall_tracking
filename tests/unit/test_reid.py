@@ -1,10 +1,16 @@
 """ReID重识别模块测试"""
 
+import os
+import sys
 import unittest
 import numpy as np
 import torch
 import time
 from typing import Tuple
+
+# 动态获取项目根目录
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, project_root)
 
 from mall_flow.reid.service import (
     FeatureExtractor, 

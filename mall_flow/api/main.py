@@ -294,10 +294,15 @@ class APIGateway:
                         self.logger.info(f"API收到投影数据: {camera_id}, 投影轨迹数: {len(projected_tracks)}")
                     elif topic.startswith("fusion.global_tracks"):
                         # 对于融合轨迹，解包并处理
+                        self.logger.info(f"API收到fusion.global_tracks消息")
                         data = msgpack.loads(packed_data, raw=False)
+                        self.logger.info(f"融合数据: 全局轨迹数={len(data.get('global_tracks', []))}")
                         processed_data = self._process_fusion_tracks(data)
                         if processed_data:
+                            self.logger.info(f"处理后的轨迹数: {len(processed_data.get('trajectories', {}))}")
                             self._broadcast_data("world_trajectory_update", processed_data)
+                        else:
+                            self.logger.warning("融合轨迹处理结果为空")
 
             except zmq.ZMQError as e:
                 if e.errno == zmq.ETERM:
@@ -686,6 +691,37 @@ async def get_camera_detections(camera_id: str):
         gateway.logger.error(f"获取摄像头 {camera_id} 检测数据失败: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/debug/projections")
+async def debug_projections():
+    """调试：查看投影数据状态"""
+    try:
+        debug_info = {
+            "latest_projections_keys": list(gateway.latest_projections.keys()),
+            "projection_data_sample": {},
+            "latest_tracks_keys": list(gateway.latest_tracks.keys()),
+            "tracks_data_sample": {}
+        }
+        
+        # 获取投影数据样本
+        for camera_id, data in list(gateway.latest_projections.items())[:2]:
+            debug_info["projection_data_sample"][camera_id] = {
+                "keys": list(data.keys()),
+                "projection_count": len(data.get("projections", [])),
+                "sample_projection": data.get("projections", [])[:1] if data.get("projections") else []
+            }
+        
+        # 获取轨迹数据样本  
+        for camera_id, data in list(gateway.latest_tracks.items())[:2]:
+            debug_info["tracks_data_sample"][camera_id] = {
+                "keys": list(data.keys()),
+                "global_tracks_count": len(data.get("global_tracks", [])),
+                "sample_track": data.get("global_tracks", [])[:1] if data.get("global_tracks") else []
+            }
+            
+        return debug_info
+    except Exception as e:
+        return {"error": str(e)}
+
 @app.get("/api/trajectories")
 async def get_trajectories():
     """获取当前的世界轨迹数据"""
@@ -694,14 +730,18 @@ async def get_trajectories():
         trajectories = {}
         
         for camera_id, projection_data in gateway.latest_projections.items():
-            projected_tracks = projection_data.get("tracks", [])
+            projected_tracks = projection_data.get("projections", [])
             for track in projected_tracks:
                 global_id = track.get("global_id")
                 world_position = track.get("world_position")
                 if global_id and world_position and len(world_position) >= 2:
-                    x, y = world_position[0], world_position[1]
+                    # 将世界坐标转换为前端地图坐标（假设30.6x16.2米对应765x405像素）
+                    world_x, world_y = world_position[0], world_position[1]
+                    map_x = (world_x / 30.6) * 765
+                    map_y = (world_y / 16.2) * 405
+                    
                     trajectories[str(global_id)] = {
-                        "points": [{"x": x, "y": y}],
+                        "points": [{"x": map_x, "y": map_y}],
                         "color": f"hsl({(global_id * 137) % 360}, 70%, 50%)",
                         "active": True,
                         "last_camera": camera_id

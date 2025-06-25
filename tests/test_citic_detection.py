@@ -102,6 +102,6 @@ if __name__ == "__main__":
     print("\n🔄 You can now run the full pipeline:")
     print("   Terminal 1: uv run python -m mall_flow.ingest.cam_ingest")
     print("   Terminal 2: uv run python -m mall_flow.detect.yolo") 
-    print("   Terminal 3: uv run python -m mall_flow.track.bytetrack")
+    print("   Terminal 3: uv run python -m mall_flow.reid.service")
     print("   Terminal 4: uv run python -m mall_flow.api.main")
     print("   Then access: http://localhost:8000")

@@ -2,6 +2,28 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## 🛡️ 系统稳定性增强 (2025-06-25 更新)
+
+### 重要修复: ReID服务崩溃问题
+ReID模块曾经频繁出现SIGSEGV崩溃 (exit code -11)，已通过以下措施修复：
+
+**1. 内存保护机制**
+- 自动PyTorch CUDA缓存清理
+- 定期垃圾回收和帧缓存过期清理  
+- 内存不足检测和恢复
+
+**2. 异常保护**
+- 特征提取输入验证和数值稳定性检查
+- Faiss索引边界检查和搜索结果验证
+- 信号处理器实现优雅关闭
+
+**3. 错误恢复**
+- 连续错误监控和自动组件重置
+- 渐进式延迟和优雅降级策略
+
+**关键修复文件**: `mall_flow/reid/service.py`
+**启动建议**: 生产环境使用 `python watchdog.py`，开发环境使用 `python run_all.py`
+
 ## Common Commands
 
 ### Development Setup
@@ -146,27 +168,37 @@ This is a real-time multi-camera people tracking system with the following pipel
 
 **重要**: 必须先启动ZMQ代理，否则其他模块无法连接！使用 `run_all.py` 或 `watchdog.py` 可确保正确的启动顺序。
 
-## 调试工具和诊断
+## 测试与调试框架
 
-系统包含多个调试和测试工具，用于诊断不同层面的问题：
+系统已重新组织测试和调试工具，提供完整的诊断和验证能力：
 
-### ZMQ通信调试
-- `debug_zmq.py` - 监听所有ZMQ消息流，显示话题统计和消息内容，用于诊断模块间通信问题
-- `test_citic_detection.py` - 测试CITIC特定视频的检测功能
+### 测试框架 (tests/)
+- **单元测试** (`tests/unit/`): 模块级功能测试
+- **集成测试** (`tests/integration/`): 端到端流水线测试
+- **独立测试** (`tests/standalone/`): 特定功能验证脚本
+- **性能测试** (`tests/performance/`): 基准测试和性能分析
 
-### 系统监控
-- `watchdog.py` - 系统健康监控，自动重启失败模块，生产环境推荐
-- `run_all.py` - 统一启动脚本，正确序列化启动各模块，避免ZMQ冲突
+推荐测试顺序：
+1. `tests/integration/test_core_pipeline.py` - 核心流水线测试（首次推荐）
+2. `tests/integration/test_zmq_communication.py` - ZMQ通信验证
+3. `tests/integration/test_full_pipeline.py` - 完整系统测试
 
-### 性能测试
-- `scripts/test_core_pipeline.py` - 核心管道测试（推荐首次运行）
-- `scripts/test_full_pipeline.py` - 完整系统测试  
-- `scripts/benchmark.py` - 性能基准测试
+### 调试工具 (debug/)
+- **ZMQ通信调试**: `debug/debug_zmq.py`, `debug/debug_zmq_messages.py`
+- **ReID模块调试**: `debug/debug_reid_detailed.py`, `debug/debug_reid_crash.py`
+- **检测模块调试**: `debug/debug_detection.py`, `debug/debug_detection_loop.py`
+- **空间融合调试**: `debug/debug_spatial_association.py`
+- **系统监控**: `debug/monitor_frontend.py`, `debug/monitor_id_stability.py`
+- **历史日志**: `debug/logs/` - 各种调试和系统运行日志
+
+### 系统启动脚本
+- `watchdog.py` - 生产环境监控启动（推荐）
+- `run_all.py` - 开发环境统一启动
 
 ### 常见调试命令
 ```bash
 # 监听ZMQ消息流（诊断模块间通信）
-uv run python debug_zmq.py
+uv run python debug/debug_zmq.py
 
 # 检查API和系统状态
 curl "http://127.0.0.1:8000/healthz" | jq

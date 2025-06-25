@@ -18,6 +18,7 @@ class MallFlowApp {
         this.lastStatsUpdate = 0;  // 限制统计更新频率
         this.statsUpdateInterval = 10000; // 10秒更新一次，降低服务器负载 // 5秒更新一次统计
         this.frameUpdateInterval = 500; // 500ms更新一次视频帧 (2 FPS) - 降低频率
+        this.trajectoryUpdateInterval = 1000; // 1秒更新一次轨迹数据
         this.lastFrameUpdate = {}; // 记录每个摄像头的最后更新时间
         this.maxConcurrentRequests = 1; // 限制并发请求数
         
@@ -33,7 +34,7 @@ class MallFlowApp {
         this.floorMapImage = null;
         
         // 地图显示选项
-        this.showCameraViews = false;
+        this.showCameraViews = true;  // 默认显示摄像头视野
         this.showZoneAnnotations = true;
         this.showTrajectoryLines = true;
         this.showOverlapRegions = true;
@@ -608,6 +609,8 @@ class MallFlowApp {
         document.getElementById('toggle-cameras').addEventListener('click', () => {
             this.showCameraViews = !this.showCameraViews;
             console.log('📹 摄像头视野:', this.showCameraViews ? '开启' : '关闭');
+            // 立即重新绘制地图
+            this.drawMap();
         });
         
         // 区域标注切换
@@ -760,14 +763,14 @@ class MallFlowApp {
     }
     
     drawZoneAnnotations() {
-        if (!this.showZoneAnnotations || !this.floorLayout || !this.floorLayout.floor) return;
+        if (!this.showZoneAnnotations || !this.floorLayout || !this.floorLayout.dimensions) return;
         
         try {
-            const zones = this.floorLayout.floor.zones;
+            const zones = this.floorLayout.zones;
             if (!zones) return;
             
-            const { width: layoutWidth, height: layoutHeight } = this.floorLayout.floor.dimensions;
-            const { width: imageWidth, height: imageHeight } = this.floorLayout.floor.map_image;
+            const { width: layoutWidth, height: layoutHeight } = this.floorLayout.dimensions;
+            const { width: imageWidth, height: imageHeight } = this.floorLayout.map_image;
             
             // 计算从世界坐标到画布坐标的缩放比例
             const scaleX = imageWidth / layoutWidth;
@@ -842,10 +845,21 @@ class MallFlowApp {
     }
     
     drawCameraViews() {
-        if (!this.showCameraViews || !this.cameras || !this.floorLayout || !this.floorLayout.floor) return;
+        console.log('🎥 drawCameraViews called:', {
+            showCameraViews: this.showCameraViews,
+            hasCameras: !!this.cameras,
+            hasFloorLayout: !!this.floorLayout,
+            hasFloorDimensions: !!(this.floorLayout && this.floorLayout.dimensions),
+            cameraCount: this.cameras ? Object.keys(this.cameras).length : 0
+        });
         
-        const { width: layoutWidth, height: layoutHeight } = this.floorLayout.floor.dimensions;
-        const { width: imageWidth, height: imageHeight } = this.floorLayout.floor.map_image;
+        if (!this.showCameraViews || !this.cameras || !this.floorLayout || !this.floorLayout.dimensions) {
+            console.log('⚠️ drawCameraViews 提前返回');
+            return;
+        }
+        
+        const { width: layoutWidth, height: layoutHeight } = this.floorLayout.dimensions;
+        const { width: imageWidth, height: imageHeight } = this.floorLayout.map_image;
         
         // 计算从世界坐标到画布坐标的缩放比例
         const scaleX = imageWidth / layoutWidth;
@@ -919,13 +933,13 @@ class MallFlowApp {
     }
     
     drawOverlapRegions() {
-        if (!this.showOverlapRegions || !this.floorLayout || !this.floorLayout.floor) return;
+        if (!this.showOverlapRegions || !this.floorLayout || !this.floorLayout.dimensions) return;
         
-        const overlapRegions = this.floorLayout.floor.overlap_regions;
+        const overlapRegions = this.floorLayout.overlap_regions;
         if (!overlapRegions) return;
         
-        const { width: layoutWidth, height: layoutHeight } = this.floorLayout.floor.dimensions;
-        const { width: imageWidth, height: imageHeight } = this.floorLayout.floor.map_image;
+        const { width: layoutWidth, height: layoutHeight } = this.floorLayout.dimensions;
+        const { width: imageWidth, height: imageHeight } = this.floorLayout.map_image;
         
         // 计算从世界坐标到画布坐标的缩放比例
         const scaleX = imageWidth / layoutWidth;

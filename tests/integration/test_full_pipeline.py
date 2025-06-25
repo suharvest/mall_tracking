@@ -16,8 +16,9 @@ import logging
 import urllib.request
 import json
 
-# 添加项目路径
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# 动态获取项目根目录
+project_root = str(Path(__file__).parent.parent.parent)
+sys.path.insert(0, project_root)
 
 from mall_flow.utils import setup_logging, get_logger, config_manager
 
@@ -219,7 +220,7 @@ async def main():
         pipeline_modules = [
             ("ingest", [sys.executable, "-m", "mall_flow.ingest.cam_ingest"]),
             ("detect", [sys.executable, "-m", "mall_flow.detect.yolo"]), 
-            ("track", [sys.executable, "-m", "mall_flow.track.bytetrack"]),
+            # Track功能已合并到detect模块，不再需要单独启动
             ("reid", [sys.executable, "-m", "mall_flow.reid.service"]),
             ("project", [sys.executable, "-m", "mall_flow.calib.project"]),
             ("analytics", [sys.executable, "-m", "mall_flow.analytics.core"]),

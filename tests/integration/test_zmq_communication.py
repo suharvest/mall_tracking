@@ -9,14 +9,14 @@ import threading
 from pathlib import Path
 from typing import Dict, List
 
-# 添加项目根目录到Python路径
-project_root = Path(__file__).parent.parent
+# 动态获取项目根目录
+project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 from mall_flow.comm.zmq_proxy import ZMQProxyService
 from mall_flow.ingest.cam_ingest import CameraIngestor
 from mall_flow.detect.yolo import PersonDetector
-from mall_flow.track.bytetrack import MultiCameraTracker
+# MultiCameraTracker功能已合并到detect模块
 from mall_flow.api.main import APIGateway
 from mall_flow.utils import setup_logging, config_manager, get_logger
 

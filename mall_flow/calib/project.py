@@ -162,7 +162,7 @@ class ProjectionService:
         self.projectors: Dict[str, HomographyProjector] = {}
         
         self.zmq_context = zmq.Context()
-        self.subscriber = create_sub_socket(self.zmq_context, ["tracks."])
+        self.subscriber = create_sub_socket(self.zmq_context, ["reid.", "tracks."])
         self.publisher = create_pub_socket(self.zmq_context)
         
         self.running = False
@@ -230,10 +230,21 @@ class ProjectionService:
                         
                         raw_data = msgpack.unpackb(data, raw=False, strict_map_key=False)
                         
-                        projected_detections = self._transform_reid_data(camera_id, raw_data)
+                        # 根据主题类型处理数据
+                        if topic_str.startswith("reid."):
+                            self.logger.info(f"投影模块收到ReID数据: {topic_str}, 数据keys: {list(raw_data.keys())}")
+                            projected_detections = self._transform_reid_data(camera_id, raw_data)
+                        elif topic_str.startswith("tracks."):
+                            self.logger.info(f"投影模块收到Tracks数据: {topic_str}, 数据keys: {list(raw_data.keys())}")
+                            projected_detections = self._transform_tracks_data(camera_id, raw_data)
+                        else:
+                            continue
                         
                         if projected_detections:
+                            self.logger.info(f"投影模块发布 {len(projected_detections)} 个投影结果到 projection.{camera_id}")
                             self._publish_projections(camera_id, projected_detections)
+                        else:
+                            self.logger.warning(f"投影模块无法生成投影结果: {topic_str}")
                     except (IndexError, msgpack.UnpackException) as e:
                         self.logger.warning(f"接收或解析消息失败 (topic: {topic_str}): {e}")
 
@@ -244,10 +255,41 @@ class ProjectionService:
                 time.sleep(1)
     
     def _transform_reid_data(self, camera_id: str, raw_data: Dict[str, Any]) -> List[ProjectedDetection]:
-        """将 tracks 数据转换为带有世界坐标的投影数据"""
+        """将ReID数据转换为带有世界坐标的投影数据"""
         projector = self.projectors[camera_id]
         transformed_list = []
         
+        # ReID数据包含global_tracks而不是tracks
+        global_tracks = raw_data.get("global_tracks", [])
+        
+        for track in global_tracks:
+            self.stats['total_detections_processed'] += 1
+            bbox = track.get("bbox")
+            if not bbox:
+                continue
+
+            world_pos = projector.project_bottom_center(tuple(bbox))
+            if world_pos is None:
+                continue
+
+            self.stats['successful_projections'] += 1
+            transformed_list.append(ProjectedDetection(
+                camera_id=camera_id,
+                local_track_id=track.get("local_track_id", -1),
+                global_id=track.get("global_id", -1),  # 现在有global_id了
+                bbox=tuple(bbox),
+                world_position=world_pos,
+                confidence=track.get("confidence", 0.0),
+                timestamp=track.get("timestamp", time.time())
+            ))
+        return transformed_list
+    
+    def _transform_tracks_data(self, camera_id: str, raw_data: Dict[str, Any]) -> List[ProjectedDetection]:
+        """将原始tracks数据转换为带有世界坐标的投影数据"""
+        projector = self.projectors[camera_id]
+        transformed_list = []
+        
+        # 原始tracks数据格式
         tracks = raw_data.get("tracks", [])
         
         for track in tracks:
@@ -264,7 +306,7 @@ class ProjectionService:
             transformed_list.append(ProjectedDetection(
                 camera_id=camera_id,
                 local_track_id=track.get("track_id", -1),
-                global_id=track.get("track_id", -1),  # 在这个阶段还没有global_id
+                global_id=track.get("track_id", -1),  # tracks阶段还没有global_id
                 bbox=tuple(bbox),
                 world_position=world_pos,
                 confidence=track.get("confidence", 0.0),

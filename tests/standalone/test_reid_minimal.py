@@ -16,6 +16,12 @@ from pathlib import Path
 # 添加项目路径
 sys.path.insert(0, str(Path(__file__).parent))
 
+import os
+import sys
+
+# 动态获取项目根目录
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, project_root)
 from mall_flow.utils import get_logger, config_manager
 from mall_flow.utils.zmq_utils import create_pub_socket, create_sub_socket
 
@@ -119,7 +125,7 @@ def test_torchreid_with_weights():
             pretrained=False
         )
         
-        weight_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_imagenet.pth"
+        weight_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_msmt17_combineall_256x128.pth"
         if os.path.exists(weight_path):
             checkpoint = torch.load(weight_path, map_location='cpu')
             

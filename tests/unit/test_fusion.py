@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """融合模块测试脚本"""
 
+import os
+import sys
 import asyncio
 import time
 import numpy as np
+
+# 动态获取项目根目录
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, project_root)
+
 from mall_flow.fusion.core import MultiCameraFusion
 from mall_flow.fusion.types import CameraObservation
 

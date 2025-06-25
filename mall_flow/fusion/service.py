@@ -91,11 +91,13 @@ class FusionService:
         asyncio.set_event_loop(loop)
         
         try:
+            self.logger.info("开始运行异步融合循环")
             loop.run_until_complete(self._async_fusion_loop())
         except Exception as e:
             self.logger.error(f"融合循环发生错误: {e}", exc_info=True)
         finally:
             loop.close()
+            self.logger.info("融合循环已关闭")
             
     def _parse_projection_data(self, data: Dict) -> List[CameraObservation]:
         """解析投影数据为观测对象"""
@@ -150,7 +152,15 @@ class FusionService:
         while self.running:
             try:
                 if self.subscriber.poll(timeout=100):
-                    topic, payload = self.subscriber.recv_multipart()
+                    message_parts = self.subscriber.recv_multipart()
+                    
+                    # ZMQ代理可能添加额外的帧，取最后两个
+                    if len(message_parts) < 2:
+                        self.logger.warning(f"收到格式错误的消息，部分数: {len(message_parts)}")
+                        continue
+                    
+                    topic = message_parts[-2]
+                    payload = message_parts[-1]
                     
                     try:
                         data = msgpack.unpackb(payload, raw=False, strict_map_key=False)
@@ -255,7 +265,7 @@ class FusionService:
             
             self.publisher.send_multipart([topic.encode(), payload])
             
-            self.logger.debug(f"发布融合结果: {len(fused_tracks)} 轨迹")
+            self.logger.info(f"发布融合结果到 {topic}: {len(fused_tracks)} 轨迹, 消息大小: {len(payload)} bytes")
             
         except Exception as e:
             self.logger.error(f"发布融合结果失败: {e}", exc_info=True)

@@ -3,6 +3,10 @@
 import asyncio
 import time
 import threading
+import gc
+import signal
+import sys
+import traceback
 from typing import List, Dict, Optional, Tuple, Any
 import numpy as np
 import torch
@@ -119,34 +123,78 @@ class FeatureExtractor:
         image: np.ndarray, 
         bbox: Tuple[float, float, float, float]
     ) -> np.ndarray:
-        """从边界框提取特征"""
+        """从边界框提取特征 - 带内存保护"""
         try:
+            # 输入验证
+            if image is None or image.size == 0:
+                self.logger.warning("输入图像为空")
+                return np.zeros(512, dtype=np.float32)
+            
+            if len(bbox) != 4:
+                self.logger.warning(f"无效的bbox格式: {bbox}")
+                return np.zeros(512, dtype=np.float32)
+            
             x1, y1, x2, y2 = map(int, bbox)
             
-            # 裁剪人体区域
+            # 裁剪人体区域 - 增强边界检查
             h, w = image.shape[:2]
+            if h <= 0 or w <= 0:
+                self.logger.warning(f"无效的图像尺寸: {h}x{w}")
+                return np.zeros(512, dtype=np.float32)
+            
             x1 = max(0, min(w-1, x1))
             y1 = max(0, min(h-1, y1))
             x2 = max(x1+1, min(w, x2))
             y2 = max(y1+1, min(h, y2))
             
+            # 检查裁剪区域大小
+            if (x2 - x1) < 5 or (y2 - y1) < 10:
+                self.logger.warning(f"裁剪区域太小: {x2-x1}x{y2-y1}")
+                return np.zeros(512, dtype=np.float32)
+            
             person_crop = image[y1:y2, x1:x2]
             
             if person_crop.size == 0:
+                self.logger.warning("裁剪结果为空")
                 return np.zeros(512, dtype=np.float32)
             
-            # 预处理
-            input_tensor = self.preprocess(person_crop)
+            # 预处理 - 增加异常处理
+            try:
+                input_tensor = self.preprocess(person_crop)
+            except Exception as e:
+                self.logger.error(f"预处理失败: {e}")
+                return np.zeros(512, dtype=np.float32)
             
-            # 提取特征
-            with torch.no_grad():
-                features = self.model(input_tensor)
-                features = features.cpu().numpy().flatten()
-            
-            return features.astype(np.float32)
+            # 提取特征 - 增加内存管理
+            try:
+                with torch.no_grad():
+                    features = self.model(input_tensor)
+                    # 立即转移到CPU并清理GPU内存
+                    features = features.cpu().numpy().flatten()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    # 清理输入tensor
+                    del input_tensor
+                    gc.collect()
+                
+                # 验证特征维度
+                if features.shape[0] != 512:
+                    self.logger.warning(f"特征维度不匹配: {features.shape[0]} != 512")
+                    return np.zeros(512, dtype=np.float32)
+                
+                return features.astype(np.float32)
+                
+            except torch.cuda.OutOfMemoryError as e:
+                self.logger.error(f"GPU内存不足: {e}")
+                torch.cuda.empty_cache()
+                return np.zeros(512, dtype=np.float32)
+            except Exception as e:
+                self.logger.error(f"模型推理失败: {e}")
+                return np.zeros(512, dtype=np.float32)
             
         except Exception as e:
             self.logger.error(f"特征提取失败: {e}")
+            traceback.print_exc()
             return np.zeros(512, dtype=np.float32)
     
     def extract_from_jpeg(
@@ -221,43 +269,83 @@ class FaissIndex:
         k: int = 5,
         threshold: float = 0.5
     ) -> List[Tuple[int, float]]:
-        """搜索最相似的特征"""
+        """搜索最相似的特征 - 带异常保护"""
         if len(self.features) == 0:
             return []
         
         try:
+            # 输入验证
+            if query_feature is None or query_feature.size == 0:
+                self.logger.warning("查询特征为空")
+                return []
+            
+            if query_feature.shape[0] != self.feature_dim:
+                self.logger.warning(f"特征维度不匹配: {query_feature.shape[0]} != {self.feature_dim}")
+                return []
+            
+            # 确保输入格式正确
             query_2d = query_feature.reshape(1, -1).astype(np.float32)
             k_actual = min(k, len(self.features))
             if k_actual == 0:
                 return []
-            distances, indices = self.index.search(query_2d, k_actual)  # type: ignore
+            
+            # Faiss搜索 - 增加异常保护
+            try:
+                distances, indices = self.index.search(query_2d, k_actual)  # type: ignore
+            except Exception as e:
+                self.logger.error(f"Faiss搜索失败: {e}")
+                return []
+            
+            # 验证搜索结果
+            if distances is None or indices is None:
+                self.logger.warning("Faiss返回空结果")
+                return []
+            
+            if len(distances) == 0 or len(indices) == 0:
+                return []
             
             results = []
-            for dist, idx in zip(distances[0], indices[0]):
-                if idx >= 0 and idx < len(self.global_ids):
-                    # 修复：HNSW返回距离，需要转换为相似度
-                    if self.index_type == "HNSW":
-                        # HNSW返回L2距离，转换为相似度（更保守的转换）
-                        dist_val = float(dist)
-                        if dist_val < 0.001:  # 几乎相同
-                            similarity = 1.0
-                        elif dist_val < 1.0:  # 相似
-                            similarity = max(0.0, 1.0 - dist_val)
-                        else:  # 差异很大
-                            similarity = 0.0
-                    else:
-                        # 内积索引直接返回相似度
-                        similarity = float(dist)
+            try:
+                for dist, idx in zip(distances[0], indices[0]):
+                    # 边界检查
+                    if not (0 <= idx < len(self.global_ids)):
+                        continue
+                    
+                    # 转换距离为相似度 - 增加数值稳定性检查
+                    try:
+                        if self.index_type == "HNSW":
+                            # HNSW返回L2距离，转换为相似度（更保守的转换）
+                            dist_val = float(dist)
+                            if np.isnan(dist_val) or np.isinf(dist_val):
+                                continue
+                            if dist_val < 0.001:  # 几乎相同
+                                similarity = 1.0
+                            elif dist_val < 1.0:  # 相似
+                                similarity = max(0.0, 1.0 - dist_val)
+                            else:  # 差异很大
+                                similarity = 0.0
+                        else:
+                            # 内积索引直接返回相似度
+                            similarity = float(dist)
+                            if np.isnan(similarity) or np.isinf(similarity):
+                                continue
                         
-                    if similarity >= threshold:
-                        global_id = self.global_ids[idx]
-                        results.append((global_id, similarity))
+                        if similarity >= threshold:
+                            global_id = self.global_ids[idx]
+                            results.append((global_id, similarity))
+                    except (ValueError, OverflowError) as e:
+                        self.logger.warning(f"距离转换失败: {e}")
+                        continue
+            
+            except Exception as e:
+                self.logger.error(f"结果处理失败: {e}")
+                return []
             
             return sorted(results, key=lambda x: x[1], reverse=True)
             
         except Exception as e:
-            
             self.logger.error(f"特征搜索失败: {e}")
+            traceback.print_exc()
             return []
     
     def remove_feature(self, global_id: int) -> None:
@@ -528,16 +616,23 @@ class ReIDService:
         self.logger = get_logger("reid_service")
         self.metrics_logger = MetricsLogger("reid_service")
         
+        # 设置信号处理器 - 防止崩溃
+        self._setup_signal_handlers()
+        
         # 核心组件
         env_config = config_manager.env_config
-        # 使用OSNet特征提取器以获得更好的重识别性能
-        self.feature_extractor = OSNetFeatureExtractor(env_config.get("torch_device", "cpu"))
-        self.faiss_index = FaissIndex()
-        self.global_tracker = GlobalTracker(
-            similarity_threshold=env_config.get("reid_threshold", 0.55),
-            max_distance=env_config.get("reid_max_distance", 5.0),
-            time_window=env_config.get("reid_time_window", 1.0)
-        )
+        try:
+            # 使用OSNet特征提取器以获得更好的重识别性能
+            self.feature_extractor = OSNetFeatureExtractor(env_config.get("torch_device", "cpu"))
+            self.faiss_index = FaissIndex()
+            self.global_tracker = GlobalTracker(
+                similarity_threshold=env_config.get("reid_threshold", 0.55),
+                max_distance=env_config.get("reid_max_distance", 5.0),
+                time_window=env_config.get("reid_time_window", 1.0)
+            )
+        except Exception as e:
+            self.logger.error(f"组件初始化失败: {e}")
+            raise
         
         # ZMQ
         self.zmq_context = zmq.Context()
@@ -551,12 +646,57 @@ class ReIDService:
         self.processing_thread: Optional[threading.Thread] = None
         self.cleanup_thread: Optional[threading.Thread] = None
         
+        # 内存管理
+        self.last_memory_cleanup = time.time()
+        self.memory_cleanup_interval = 300  # 5分钟清理一次
+        
         # 帧缓存 - 增加容量以应对延迟
         self.frame_cache: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100))
         self.cache_timestamps: Dict[str, float] = {}
         
         self.stats_thread: Optional[threading.Thread] = None
         self.stats = {}
+    
+    def _setup_signal_handlers(self):
+        """设置信号处理器防止崩溃"""
+        def signal_handler(signum, frame):
+            self.logger.warning(f"收到信号 {signum}，优雅关闭服务")
+            self.stop()
+            sys.exit(0)
+        
+        # 处理常见的终止信号
+        try:
+            signal.signal(signal.SIGTERM, signal_handler)
+            signal.signal(signal.SIGINT, signal_handler)
+            if hasattr(signal, 'SIGHUP'):
+                signal.signal(signal.SIGHUP, signal_handler)
+        except Exception as e:
+            self.logger.warning(f"信号处理器设置失败: {e}")
+    
+    def _perform_memory_cleanup(self):
+        """执行内存清理"""
+        try:
+            # 清理PyTorch缓存
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            
+            # 强制垃圾回收
+            gc.collect()
+            
+            # 清理过期的帧缓存
+            current_time = time.time()
+            for camera_id in list(self.frame_cache.keys()):
+                if current_time - self.cache_timestamps.get(camera_id, 0) > 60:  # 1分钟过期
+                    if camera_id in self.frame_cache:
+                        self.frame_cache[camera_id].clear()
+                    if camera_id in self.cache_timestamps:
+                        del self.cache_timestamps[camera_id]
+            
+            self.last_memory_cleanup = current_time
+            self.logger.debug("内存清理完成")
+            
+        except Exception as e:
+            self.logger.error(f"内存清理失败: {e}")
     
     def start(self) -> None:
         """启动ReID服务"""
@@ -628,23 +768,42 @@ class ReIDService:
         return best_match.get("frame") if best_match else None
 
     def _processing_loop(self) -> None:
-        """主处理循环"""
+        """主处理循环 - 带内存保护和错误恢复"""
         self.logger.info("启动ReID处理循环...")
         
         # 设置接收超时，避免永久阻塞
         self.zmq_subscriber.setsockopt(zmq.RCVTIMEO, 1000)  # 1秒超时
         
+        error_count = 0
+        max_errors = 10  # 最大连续错误数
+        
         while self.running:
             try:
-                message_parts = self.zmq_subscriber.recv_multipart()
+                # 定期内存清理
+                current_time = time.time()
+                if current_time - self.last_memory_cleanup > self.memory_cleanup_interval:
+                    self._perform_memory_cleanup()
+                
+                # 接收消息
+                try:
+                    message_parts = self.zmq_subscriber.recv_multipart()
+                except zmq.Again:
+                    # 超时，继续循环
+                    continue
+                
                 self.logger.debug(f"Reid收到消息: {len(message_parts)} 部分")
                 if len(message_parts) < 2:
                     continue
                 
-                topic, msg = message_parts[-2:]
-                topic_str = topic.decode('utf-8')
-                camera_id = topic_str.split('.')[-1]
-                data = msgpack.loads(msg, raw=False)
+                # 解析消息
+                try:
+                    topic, msg = message_parts[-2:]
+                    topic_str = topic.decode('utf-8')
+                    camera_id = topic_str.split('.')[-1]
+                    data = msgpack.loads(msg, raw=False, strict_map_key=False)
+                except Exception as e:
+                    self.logger.error(f"消息解析失败: {e}")
+                    continue
 
                 # --- 关键修复：区分帧消息和轨迹消息 ---
                 if topic_str.startswith("frames."):
@@ -723,9 +882,36 @@ class ReIDService:
                 # 接收超时，继续下一次循环
                 self.logger.debug("Reid接收超时，继续等待...")
                 continue
+            except MemoryError as e:
+                self.logger.error(f"内存不足: {e}")
+                self._perform_memory_cleanup()
+                error_count += 1
+                time.sleep(1.0)  # 内存错误时稍长暂停
             except Exception as e:
-                self.logger.error(f"ReID处理异常: {e}", exc_info=True)
-                time.sleep(0.1)  # 发生错误时短暂暂停
+                self.logger.error(f"ReID处理异常: {e}")
+                traceback.print_exc()
+                error_count += 1
+                
+                # 错误恢复机制
+                if error_count >= max_errors:
+                    self.logger.error(f"连续错误过多({error_count})，尝试重置组件")
+                    try:
+                        # 尝试重置关键组件
+                        self._perform_memory_cleanup()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        error_count = 0  # 重置错误计数
+                        time.sleep(5.0)  # 较长的恢复暂停
+                    except Exception as reset_error:
+                        self.logger.error(f"组件重置失败: {reset_error}")
+                        break  # 无法恢复，退出循环
+                else:
+                    time.sleep(0.5)  # 发生错误时短暂暂停
+            else:
+                # 成功处理，重置错误计数
+                error_count = 0
+        
+        self.logger.info("ReID处理循环结束")
     
     def _process_track(self, camera_id: str, track_dict: Dict[str, Any], timestamp: float) -> Optional[int]:
         """处理单个轨迹，提取特征并进行关联"""
@@ -740,15 +926,22 @@ class ReIDService:
             self.logger.warning(f"轨迹数据不完整，跳过: local_id={local_track_id}, bbox={bbox is not None}, jpeg={jpeg_data is not None}")
             return None
 
-        # 2. 提取特征
+        # 2. 提取特征 - 增加异常保护
         self.logger.debug(f"开始特征提取: cam={camera_id}, local_id={local_track_id}")
-        feature = self.feature_extractor.extract_from_jpeg(jpeg_data, bbox)
-        if np.all(feature == 0):
-            if 'invalid_features' not in self.stats:
-                self.stats['invalid_features'] = 0
-            self.stats['invalid_features'] += 1
-            self.logger.warning(f"特征提取失败: cam={camera_id}, local_id={local_track_id}")
-            return None  # 特征提取失败
+        try:
+            feature = self.feature_extractor.extract_from_jpeg(jpeg_data, bbox)
+            if feature is None or np.all(feature == 0):
+                if 'invalid_features' not in self.stats:
+                    self.stats['invalid_features'] = 0
+                self.stats['invalid_features'] += 1
+                self.logger.warning(f"特征提取失败: cam={camera_id}, local_id={local_track_id}")
+                return None  # 特征提取失败
+        except Exception as e:
+            self.logger.error(f"特征提取异常: cam={camera_id}, local_id={local_track_id}, error={e}")
+            if 'feature_extraction_errors' not in self.stats:
+                self.stats['feature_extraction_errors'] = 0
+            self.stats['feature_extraction_errors'] += 1
+            return None
         
         if 'valid_features' not in self.stats:
             self.stats['valid_features'] = 0
