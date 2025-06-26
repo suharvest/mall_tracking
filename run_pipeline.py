@@ -371,26 +371,35 @@ class AsyncPipeline:
                     # 为每个检测框提取特征
                     detections_with_features = []
                     
+                    # --- Start of Optimized Batch Processing ---
+                    crops_to_process = []
+                    valid_detections = []
+
                     for detection in detection_packet.detections:
                         bbox = detection.get("bbox")
                         if not bbox:
                             continue
                         
-                        # 从原始帧中裁剪检测框
                         x1, y1, x2, y2 = map(int, bbox)
                         crop = detection_packet.frame[y1:y2, x1:x2]
                         
                         if crop.size > 0:
-                            # 提取特征向量
-                            feature = extractor.extract_feature(crop)
-                            
-                            # 完整复制检测信息，并添加特征
-                            detection_with_feature = detection.copy()
-                            detection_with_feature["feature"] = feature
-                            detections_with_features.append(detection_with_feature)
+                            crops_to_process.append(crop)
+                            valid_detections.append(detection)
                         else:
-                            # 如果裁剪失败，仍然保留原始检测信息但不加特征
+                            # If crop is invalid, we still pass the detection through without a feature
                             detections_with_features.append(detection.copy())
+
+                    # Perform batched feature extraction if there are valid crops
+                    if crops_to_process:
+                        features_list = extractor.extract_features_batched(crops_to_process)
+                        
+                        for i, detection in enumerate(valid_detections):
+                            detection_with_feature = detection.copy()
+                            detection_with_feature["feature"] = features_list[i]
+                            detections_with_features.append(detection_with_feature)
+                    
+                    # --- End of Optimized Batch Processing ---
                     
                     # 创建带特征的数据包
                     feature_packet = DetectionWithFeature(

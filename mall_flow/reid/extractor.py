@@ -69,27 +69,59 @@ class FeatureExtractor:
         
         return LightReIDNet()
     
-    def preprocess(self, image: np.ndarray) -> Optional[torch.Tensor]:
-        """预处理图像"""
+    def preprocess_single(self, image: np.ndarray) -> Optional[torch.Tensor]:
+        """Preprocesses a single image for batching."""
         try:
-            # 输入验证
             if image is None or image.size == 0:
                 return None
             
-            # 调整大小
             image = cv2.resize(image, self.input_size)
-            
-            # 归一化
             image = image.astype(np.float32) / 255.0
             image = (image - self.mean) / self.std
             
-            # 转换为tensor
-            image_tensor = torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0)
-            return image_tensor.to(self.device)
+            # Return tensor without the batch dimension, ready for stacking
+            return torch.from_numpy(image).permute(2, 0, 1)
             
         except Exception as e:
-            self.logger.error(f"图像预处理失败: {e}")
+            self.logger.error(f"Single image preprocess failed: {e}")
             return None
+
+    def extract_features_batched(self, crops: list[np.ndarray]) -> list[np.ndarray]:
+        """Extracts features from a batch of image crops."""
+        if not crops:
+            return []
+
+        preprocessed_crops = [self.preprocess_single(crop) for crop in crops]
+        
+        # Filter out any crops that failed preprocessing
+        valid_crops_tensors = [tensor for tensor in preprocessed_crops if tensor is not None]
+        if not valid_crops_tensors:
+            return [np.zeros(256, dtype=np.float32) for _ in crops]
+
+        # Stack tensors into a single batch and move to device
+        input_batch = torch.stack(valid_crops_tensors).to(self.device)
+
+        try:
+            with torch.no_grad():
+                batch_features = self.model(input_batch).cpu().numpy()
+            
+            # Create a full list of features, inserting zeros for failed crops
+            features_iter = iter(batch_features)
+            result_features = [
+                next(features_iter) if tensor is not None else np.zeros(256, dtype=np.float32)
+                for tensor in preprocessed_crops
+            ]
+            return result_features
+
+        except Exception as e:
+            self.logger.error(f"Batched feature extraction failed: {e}")
+            # Return zeros for all crops in case of a batch-level error
+            return [np.zeros(256, dtype=np.float32) for _ in crops]
+        finally:
+            del input_batch
+            if self.device.type == 'cuda':
+                torch.cuda.empty_cache()
+            gc.collect()
     
     def extract_feature(self, crop: np.ndarray) -> np.ndarray:
         """从图像裁剪中提取特征向量"""

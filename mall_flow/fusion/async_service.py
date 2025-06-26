@@ -186,54 +186,54 @@ class AsyncFusionCore:
         obs: AsyncCameraObservation, 
         track: AsyncFusedTrack
     ) -> float:
-        """计算观测与轨迹的关联分数（V2，优化单摄稳定性）"""
+        """计算观测与轨迹的关联分数（V3，增强单摄稳定性）"""
         
-        # 1. 空间距离分数 (主要权重)
+        # 1. 空间距离分数
         obs_pos = np.array(obs.world_position)
         track_pos = np.array(track.world_position)
         distance = np.linalg.norm(obs_pos - track_pos)
         
-        # 超过最大距离，直接判定不匹配
         if distance > self.max_distance:
             return 0.0
         
-        # 距离越近，分数越高
         spatial_score = 1.0 - (distance / self.max_distance)
         
         # 2. 特征相似度分数
         feature_score = 0.0
         if obs.feature is not None and track.global_id in self.observation_history:
-            best_feature_similarity = 0.0
-            for hist_obs in self.observation_history[track.global_id]:
-                if hist_obs.feature is not None:
-                    # 特征已经过L2归一化，直接点积即为余弦相似度
-                    similarity = np.dot(obs.feature, hist_obs.feature)
-                    best_feature_similarity = max(best_feature_similarity, similarity)
-            
-            if best_feature_similarity > self.feature_threshold:
-                # 归一化到0-1
-                feature_score = (best_feature_similarity - self.feature_threshold) / (1.0 - self.feature_threshold)
-        
-        # 3. local_track_id一致性奖励
-        local_id_bonus = 0.0
+            # 获取历史特征
+            history_features = [h.feature for h in self.observation_history[track.global_id] if h.feature is not None]
+            if history_features:
+                # 与历史特征的平均值进行比较，以获得更稳定的相似度
+                avg_feature = np.mean(history_features, axis=0)
+                avg_feature /= np.linalg.norm(avg_feature) # 归一化
+                
+                similarity = np.dot(obs.feature, avg_feature)
+                if similarity > self.feature_threshold:
+                    feature_score = (similarity - self.feature_threshold) / (1.0 - self.feature_threshold)
+
+        # 3. 检查local_track_id是否一致
+        is_local_id_consistent = False
         if obs.camera_id in track.cameras:
-            # 检查是否有相同摄像头的历史观测
-            recent_observations = [hist_obs for hist_obs in self.observation_history.get(track.global_id, [])
-                                 if hist_obs.camera_id == obs.camera_id]
-            if recent_observations:
-                latest_obs = max(recent_observations, key=lambda x: x.timestamp)
-                if latest_obs.local_track_id == obs.local_track_id:
-                    # 如果local_id没变，给予巨大奖励，确保单摄内跟踪稳定
-                    local_id_bonus = 0.5
-        
-        # 最终分数：组合各项，并给予local_id奖励极高的优先度
-        # 基础分 = 空间(70%) + 特征(30%)
-        base_score = spatial_score * 0.7 + feature_score * 0.3
-        
-        # 如果local_id一致，几乎可以确定是同一个人
-        final_score = base_score + local_id_bonus
-        
-        return min(final_score, 1.0)
+            # 查找此摄像头在轨迹历史中的最新观测
+            latest_obs_in_cam = next((h for h in reversed(self.observation_history.get(track.global_id, [])) if h.camera_id == obs.camera_id), None)
+            if latest_obs_in_cam and latest_obs_in_cam.local_track_id == obs.local_track_id:
+                is_local_id_consistent = True
+
+        # 4. 根据场景计算最终分数
+        if is_local_id_consistent:
+            # 场景A: 单摄稳定跟踪。local_id没变，基本就是同一个人。
+            # 主要依赖空间距离，给予高分。
+            return 0.9 * spatial_score + 0.1  # 确保分数很高
+        else:
+            # 场景B: 跨摄像头关联 或 单摄ID切换（重捕获）。
+            # 这种情况必须严重依赖特征相似度。
+            if feature_score > 0.2: # 特征必须有一定程度的匹配
+                # 权重：特征占60%，空间占40%
+                return feature_score * 0.6 + spatial_score * 0.4
+            else:
+                # 如果特征不匹配，很可能是另一个人，只给一个很低的空间分，避免错误关联。
+                return spatial_score * 0.1
     
     async def _update_track(self, global_id: int, obs: AsyncCameraObservation):
         """更新现有轨迹 - 使用卡尔曼滤波器"""
@@ -285,12 +285,12 @@ class AsyncFusionCore:
 
         if hasattr(self, '_recently_removed_tracks'):
             for track_info in self._recently_removed_tracks[:]:
-                # 检查时间（2秒内）和空间（1米内）
-                if (current_time - track_info['remove_time'] < 2.0):
+                # 检查时间（3秒内）和空间（1.5米内）- 放宽条件
+                if (current_time - track_info['remove_time'] < 3.0):
                     last_pos = np.array(track_info['last_position'])
                     distance = np.linalg.norm(obs_pos - last_pos)
                     
-                    if distance < 1.0: # 1米内，极有可能是同一个人
+                    if distance < 1.5: # 1.5米内
                         reuse_id = track_info['global_id']
                         self._recently_removed_tracks.remove(track_info)
                         self.logger.info(
