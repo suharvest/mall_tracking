@@ -1,290 +1,125 @@
-# CLAUDE.md
+# CLAUDE.md - V2 Async Pipeline
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to Claude Code when working with code in this repository. It reflects the **V2 Single-Process Async Pipeline architecture**.
 
-## 🛡️ 系统稳定性增强 (2025-06-25 更新)
+## 🚀 V2 Architecture: Async Pipeline (run_pipeline.py)
 
-### 重要修复: ReID服务崩溃问题
-ReID模块曾经频繁出现SIGSEGV崩溃 (exit code -11)，已通过以下措施修复：
+The system has been refactored from a multi-process ZMQ architecture to a **single-process, non-blocking asynchronous pipeline**. This significantly reduces complexity and inter-process communication overhead, leading to lower latency.
 
-**1. 内存保护机制**
-- 自动PyTorch CUDA缓存清理
-- 定期垃圾回收和帧缓存过期清理  
-- 内存不足检测和恢复
+### Core Concepts
+- **Main Script**: `run_pipeline.py` is the single entry point. It launches all components.
+- **Concurrency**: Based on `asyncio` for cooperative multitasking. All I/O operations (video decoding, web server) are non-blocking.
+- **Data Flow**: Data objects (e.g., `FramePacket`, `DetectionPacket`) are passed between workers via `asyncio.Queue` for in-memory, high-speed communication.
+- **Workers**: Each processing stage (detection, ReID, fusion) runs as a dedicated `asyncio.Task` (coroutine).
 
-**2. 异常保护**
-- 特征提取输入验证和数值稳定性检查
-- Faiss索引边界检查和搜索结果验证
-- 信号处理器实现优雅关闭
+### V2 Pipeline Diagram
+```mermaid
+graph TD
+    subgraph "Async Pipeline (run_pipeline.py)"
+        A[Frame Generators] -- FramePacket --> B(Frame Queue);
+        B -- FramePacket --> C[Detection Worker];
+        C -- DetectionPacket --> D(Detection Queue);
+        D -- DetectionPacket --> E[Re-ID Feature Worker];
+        E -- DetectionWithFeature --> F(Feature Queue);
+        F -- DetectionWithFeature --> G[Fusion Worker];
+        G -- GlobalTrackUpdate --> H(Fusion Queue);
+    end
 
-**3. 错误恢复**
-- 连续错误监控和自动组件重置
-- 渐进式延迟和优雅降级策略
+    subgraph "API Gateway (FastAPI)"
+        I[API & WebSocket Server]
+        H -- GlobalTrackUpdate --> I;
+        A -- Caches Latest Frames --> I;
+        C -- Caches Latest Detections --> I;
+        G -- Caches ID Mappings --> I;
+    end
+    
+    subgraph "Frontend"
+      J((Web UI))
+    end
 
-**关键修复文件**: `mall_flow/reid/service.py`
-**启动建议**: 生产环境使用 `python watchdog.py`，开发环境使用 `python run_all.py`
-
-## Common Commands
-
-### Development Setup
-```bash
-# Install dependencies (recommended)
-uv sync
-
-# Activate virtual environment
-source .venv/bin/activate
-
-# Or run commands directly with uv
-uv run <command>
+    I -- Trajectory (WebSocket) --> J;
+    J -- Request Frame (HTTP) --> I;
+    I -- Frame Data (JPEG) --> J;
+    J -- Request Detections (HTTP) --> I;
+    I -- Detections with GlobalID --> J;
 ```
 
-### Code Quality
-```bash
-# Format code
-make format  # or: uv run black mall_flow/ tests/ && uv run isort mall_flow/ tests/
+### Key Files in V2 Architecture
 
-# Lint code
-make lint    # or: uv run flake8 mall_flow/ && uv run mypy mall_flow/
-
-# Run tests
-make test    # or: uv run pytest tests/ -v
-
-# Complete check (format, lint, test)
-make check
-```
+| Path | Role in V2 |
+|---|---|
+| `run_pipeline.py` | **System Core**. Launches and manages the entire async pipeline, including all workers and the API server. |
+| `mall_flow/api/async_main.py` | **API Gateway**. The FastAPI app, handling HTTP requests and WebSocket connections. It gets data directly from shared pipeline caches. |
+| `mall_flow/detect/yolo.py` | Defines `YOLODetector` class, used by the Detection Worker. |
+| `mall_flow/reid/extractor.py` | Defines `FeatureExtractor` class, used by the Re-ID Worker. |
+| `mall_flow/fusion/async_service.py`| **Fusion Core**. `AsyncFusionCore` handles track association, global ID management, and Kalman filtering. |
+| `mall_flow/calib/projector.py` | **Coordinate Projection**. A utility class used by the Detection Worker to add world coordinates. |
+| `configs/cameras_enhanced.yaml` | **Primary Camera Config**. Defines video source, FPS, homography, etc. |
+| `configs/system.env` | **System Config**. Inference device, log level, algorithm thresholds. |
 
 ### Running the System
 
-**ZMQ架构**: 使用ZMQ代理架构，由中央代理转发所有模块间的消息
-
 ```bash
-# 推荐启动方法 (按正确顺序启动所有模块)
-python run_all.py                               # 完整系统启动 (推荐)
-python watchdog.py                              # 带健康监控的系统启动 (生产环境推荐)
-
-# 系统测试
-uv run python scripts/test_core_pipeline.py    # 核心管道测试 (推荐首次运行)
-uv run python scripts/test_full_pipeline.py    # 完整系统测试  
-uv run python scripts/benchmark.py             # 性能基准测试
-
-# 手动模块启动 (调试用，必须按顺序)
-# 1. 首先启动ZMQ代理 (必须首先启动)
-uv run python -m mall_flow.comm.zmq_proxy     # ZMQ代理服务
-
-# 2. 然后启动其他模块 (任意顺序)
-uv run python -m mall_flow.ingest.cam_ingest   # 数据采集
-uv run python -m mall_flow.detect.yolo         # 目标检测  
-uv run python -m mall_flow.reid.service        # 重识别
-uv run python -m mall_flow.calib.project       # 坐标变换
-uv run python -m mall_flow.fusion.service      # 数据融合
-uv run python -m mall_flow.api.main            # API网关
+# The primary and recommended way to run the new architecture
+python run_pipeline.py
 ```
+*Legacy scripts like `run_all.py` and `watchdog.py` are for the old ZMQ architecture and should not be used.*
 
-### System Monitoring
+---
 
-The `watchdog.py` script provides automatic health monitoring and module recovery:
+## 🔧 Debugging & Troubleshooting in V2
 
-- **Health Checks**: Monitors CPU, memory, and API responsiveness
-- **Auto-Recovery**: Automatically restarts failed modules
-- **Sequential Startup**: Ensures proper module initialization order
-- **ZMQ Conflict Prevention**: Manages socket lifecycle correctly
-
-**For production use, prefer `watchdog.py` over `run_all.py`.**
-
-## System Architecture
-
-This is a real-time multi-camera people tracking system with the following pipeline:
-
-1. **Data Ingestion** (`mall_flow/ingest/`) - Captures video from RTSP cameras or local files
-2. **Object Detection & Tracking** (`mall_flow/detect/`) - YOLOv8n person detection + ByteTrack
-3. **Re-identification** (`mall_flow/reid/`) - CNN + Faiss HNSW for cross-camera person matching
-4. **Coordinate Projection** (`mall_flow/calib/`) - Homography transformation to unified floor coordinates
-5. **Data Fusion** (`mall_flow/fusion/`) - Re-ID based track association and Kalman filtering
-6. **API Gateway** (`mall_flow/api/`) - FastAPI with REST endpoints and WebSocket streaming
-
-### Key Architecture Points
-
-- **Message Queue**: **ZMQ代理架构** (中央代理转发消息):
-  - **Frontend**: `ipc:///tmp/mall_frontend.zmq` - 所有发布者连接的端点
-  - **Backend**: `ipc:///tmp/mall_backend.zmq` - 所有订阅者连接的端点
-  - **Serialization**: msgpack with binary-safe encoding (`use_bin_type=True`)
-  - **Pattern**: 发布者CONNECT到frontend，订阅者CONNECT到backend
-- **Database**: DuckDB for trajectory and analytics data storage  
-- **Configuration**: YAML for cameras (`configs/cams.yaml`) and ENV for system settings (`configs/system.env`)
-- **Logging**: Centralized logging system with daily rotation in `logs/` directory
-- **Device Support**: CPU, CUDA, and Apple Silicon (MPS) for PyTorch inference
-
-### 🔧 ZMQ通讯架构 (ZMQ代理模式)
-
-**架构原则**: 使用中央ZMQ代理架构，确保可靠的消息转发和模块解耦
-
-#### 核心设计
-```
-发布者模块 → [Frontend] ZMQ代理 [Backend] → 订阅者模块
-```
-
-#### ZMQ代理服务 (`mall_flow/comm/zmq_proxy.py`)
-- **Frontend Socket**: XSUB, BIND到 `ipc:///tmp/mall_frontend.zmq`
-- **Backend Socket**: XPUB, BIND到 `ipc:///tmp/mall_backend.zmq`
-- **作用**: 接收所有发布者的消息，转发给所有订阅者
-
-#### 模块连接模式
-1. **数据采集模块** (`cam_ingest.py`):
-   - 模式: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`
-   - 发布: `frames.<camera_id>` 主题
-
-2. **检测与追踪模块** (`yolo.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `frames.*`
-   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `tracks.<camera_id>` 主题
-
-3. **重识别模块** (`reid/service.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `tracks.*` 和 `frames.*`
-   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `reid.<camera_id>`
-
-4. **坐标变换模块** (`calib/project.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `reid.*`
-   - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `projection.<camera_id>`
-
-5. **数据融合模块** (`fusion/service.py`):
-    - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `projection.*`
-    - 发布: PUB socket CONNECT 到 `ipc:///tmp/mall_frontend.zmq`，发布 `fusion.global_tracks`
-
-6. **API网关** (`api/main.py`):
-   - 订阅: SUB socket CONNECT 到 `ipc:///tmp/mall_backend.zmq`，订阅 `fusion.global_tracks`
-
-#### 关键架构点
-- **BIND vs CONNECT**: 只有ZMQ代理使用BIND，所有其他模块使用CONNECT
-- **zmq_utils.py**: 统一的连接管理，确保正确的端点连接
-- **msgpack编码**: 使用 `msgpack.packb(data, use_bin_type=True)` 处理二进制数据
-- **错误处理**: 在解包时使用 `raw=False, strict_map_key=False` 参数
-
-#### 启动顺序 (关键)
-1. **ZMQ代理服务** (必须首先启动，BIND端点)
-2. **数据采集 & 检测模块**
-3. **重识别模块**
-4. **坐标变换模块**
-5. **数据融合模块**
-6. **API网关** (可以最后启动)
-
-**重要**: 必须先启动ZMQ代理，否则其他模块无法连接！使用 `run_all.py` 或 `watchdog.py` 可确保正确的启动顺序。
-
-## 测试与调试框架
-
-系统已重新组织测试和调试工具，提供完整的诊断和验证能力：
-
-### 测试框架 (tests/)
-- **单元测试** (`tests/unit/`): 模块级功能测试
-- **集成测试** (`tests/integration/`): 端到端流水线测试
-- **独立测试** (`tests/standalone/`): 特定功能验证脚本
-- **性能测试** (`tests/performance/`): 基准测试和性能分析
-
-推荐测试顺序：
-1. `tests/integration/test_core_pipeline.py` - 核心流水线测试（首次推荐）
-2. `tests/integration/test_zmq_communication.py` - ZMQ通信验证
-3. `tests/integration/test_full_pipeline.py` - 完整系统测试
-
-### 调试工具 (debug/)
-- **ZMQ通信调试**: `debug/debug_zmq.py`, `debug/debug_zmq_messages.py`
-- **ReID模块调试**: `debug/debug_reid_detailed.py`, `debug/debug_reid_crash.py`
-- **检测模块调试**: `debug/debug_detection.py`, `debug/debug_detection_loop.py`
-- **空间融合调试**: `debug/debug_spatial_association.py`
-- **系统监控**: `debug/monitor_frontend.py`, `debug/monitor_id_stability.py`
-- **历史日志**: `debug/logs/` - 各种调试和系统运行日志
-
-### 系统启动脚本
-- `watchdog.py` - 生产环境监控启动（推荐）
-- `run_all.py` - 开发环境统一启动
-
-### 常见调试命令
+### Common Commands
 ```bash
-# 监听ZMQ消息流（诊断模块间通信）
-uv run python debug/debug_zmq.py
-
-# 检查API和系统状态
+# Check API and system status
 curl "http://127.0.0.1:8000/healthz" | jq
 curl "http://127.0.0.1:8000/api/stats" | jq
 
-# 检查具体摄像头数据流
-curl "http://127.0.0.1:8000/api/cameras/HallWide/frame" | jq
+# Check specific camera data stream
+# Frame endpoint returns a JPEG image
+curl "http://127.0.0.1:8000/api/cameras/HallWide/frame" --output frame.jpg
+# Detections endpoint returns JSON
 curl "http://127.0.0.1:8000/api/cameras/HallWide/detections" | jq
 
-# 检查系统进程状态
-ps aux | grep "mall_flow"
-
-# 实时查看模块日志
-tail -f logs/ingest.log    # 数据采集日志
-tail -f logs/detect.log    # 检测模块日志  
-tail -f logs/api.log       # API网关日志
-
-# 检查ZMQ socket文件
-ls -la /tmp/mall_*.zmq
-lsof /tmp/mall_frontend.zmq
-lsof /tmp/mall_backend.zmq
-
-# 检查系统配置
-cat configs/system.env | grep -E "(CONFIDENCE|THRESHOLD)"
+# Real-time logging
+tail -f logs/mall_flow.log
 ```
 
-### 常见问题诊断
+### Common Problems & Solutions
 
-1. **ZMQ通信失败** - 确保ZMQ代理先启动，使用 `debug_zmq.py` 检查消息流
-2. **检测不工作** - 检查YOLO置信度阈值 (`configs/system.env`)
-3. **前端无视频** - 检查数据采集模块和API帧端点，确认API网关接收到消息
-4. **模块启动失败** - 使用 `run_all.py` 统一启动，确保ZMQ代理先启动
-5. **API网关无数据** - 检查API统计 `/api/stats` 中的 `total_messages_received` 是否为0
+1.  **Bounding Boxes Not Showing**:
+    - **Cause**: The data packet sent from one worker to the next is missing the `bbox` field. This most recently happened in the `reid_feature_worker` in `run_pipeline.py`.
+    - **Solution**: Ensure that when a worker creates a new data packet, it **copies all fields** from the input packet before adding its own results (e.g., `detection.copy()`). Also, ensure the API (`async_main.py`) returns `frame_width` and `frame_height` at the top level of the JSON response for the detections endpoint.
 
-### 关键调试教训 (Key Debugging Lessons)
+2.  **ID Instability (ID Drift)**:
+    - **Cause**: The fusion logic is too sensitive to `local_track_id` changes from ByteTrack, or it doesn't correctly re-acquire a track after a brief disappearance.
+    - **Solution**: In `mall_flow/fusion/async_service.py`:
+        - The `_calculate_association_score` function should heavily weigh spatial distance and feature similarity, giving a bonus for `local_track_id` consistency but not failing if it changes.
+        - The `_create_new_track` function should have robust logic to check if a "new" detection is spatially and temporally very close to a recently deleted track, and if so, "reuse" the old `global_id`.
 
--   **`AttributeError` due to Config Access**: `detect` 模块曾因使用 `config_manager.config` (用于文件配置) 而非 `config_manager.env_config` (用于环境变量) 访问配置而崩溃。**教训**: 必须严格区分不同配置源的访问API。
+3.  **No Data on Frontend**:
+    - **Cause**: An exception in one of the async workers can halt the pipeline flow. The API server might still be running, but no new data reaches it.
+    - **Solution**: Check `logs/mall_flow.log` for tracebacks. An error in any worker (e.g., `detection_worker`) will break the chain.
 
--   **ZMQ Proxy Message Framing**: ZMQ的 `XPUB/XSUB` 代理模式会在消息前自动添加一个"订阅"帧，将一个`[topic, data]`消息变为`[subscription, topic, data]`。这会导致期望固定部分数量的消费者出现 `ValueError`。**教训**: ZMQ消费者必须编写得足够健壮，能够处理可变数量的消息部分，例如使用 `*_, topic, data = message_parts` 来安全地解包。
+4.  **Low Performance / High Latency**:
+    - **Cause**: A worker is taking too long, causing `asyncio.Queue` to fill up and drop frames. This could be due to running on CPU, high-resolution video, or high FPS.
+    - **Solution**:
+        - Ensure `REMOTE_TORCH_DEVICE` is set correctly in `configs/system.env`.
+        - Lower the `fps` for cameras in `configs/cameras_enhanced.yaml`.
+        - Check log messages for queue size warnings.
 
--   **Numpy Serialization `TypeError`**: `msgpack` 库无法直接序列化 `numpy.float32` 等Numpy原生数值类型。**教训**: 在通过ZMQ发送数据前，所有包含Numpy对象的字典或列表都必须被"净化"，将Numpy数值转换为标准的Python `float` 或 `int`。
+### Critical Data Flow & Dataclasses
+The pipeline relies on a set of dataclasses defined in `run_pipeline.py` to pass information. A bug is often a field being dropped from one dataclass to the next.
 
--   **`KeyError` in Re-ID Service**: `reid` 服务曾因`tracks`数据比对应的`frames`数据先到达，导致查找帧数据时出现 `KeyError: 'jpeg_data'`。**教训**: 对于需要关联多个异步ZMQ主题的服务，必须实现一个内部缓存（例如基于时间戳的字典）。当一条数据到达时，先在缓存中查找其关联数据；如果未找到，则将当前数据存入缓存，等待其伙伴数据到达。
+- `FramePacket`: `{camera_id, timestamp, frame, width, height, ...}`
+- `DetectionPacket`: `{camera_id, timestamp, frame, detections: [{local_track_id, bbox, world_position, ...}], ...}`
+- `DetectionWithFeature`: `{camera_id, timestamp, detections: [{local_track_id, bbox, world_position, feature, ...}], ...}`
+- `GlobalTrackUpdate`: `{timestamp, global_tracks: [{global_id, world_position, ...}], id_mapping, ...}`
 
--   **ZMQ Socket Thread Safety**: 在`cam_ingest.py`中，多个摄像头线程并发访问同一个ZMQ发布者socket实例导致了 `AssertionError` 崩溃。**教训**: ZMQ socket实例本身不是线程安全的。如果多个线程需要通过同一个socket发送消息，必须使用 `threading.Lock` 来保护socket的访问。
-
--   **Frontend Blob vs. JSON**: 前端JS代码曾使用 `response.json()` 来处理从视频API返回的响应，但后端实际发送的是原始图像数据 (`image/jpeg`)。这导致了 `SyntaxError: Unexpected token`。**教训**: `fetch` API必须根据 `Content-Type` 使用正确的响应解析方法，对于图像应使用 `response.blob()`。
-
--   **Canvas Overlay for Bounding Boxes**: 在视频上绘制边界框的正确且高效的方式是在HTML中，将`<canvas>`元素绝对定位在`<video>`元素之上。**教训**: 视频播放和覆盖层（如边界框、标签）的渲染应在独立的循环中进行，并通过共享状态（如最新的边界框坐标）来同步，这样可以获得最佳性能并避免逻辑混淆。
-
-### Critical Data Flow
-
-Each module publishes/subscribes to specific ZMQ topics:
-- `frames.<camera_id>` - Raw video frames (JPEG encoded)
-- `detections.<camera_id>` - YOLO detection results
-- `tracks.<camera_id>` - ByteTrack tracking results
-- `reid.<camera_id>` - Re-identification results (with global_id)
-- `projection.<camera_id>` - Projected world coordinates
-- `fusion.global_tracks` - Final fused trajectory data
-
-### Configuration Structure
-
-- `configs/cams.yaml` - Camera definitions with RTSP URLs, homography matrices, FPS settings
-- `configs/system.env` - Environment variables for device selection, thresholds, performance tuning
-- `configs/homography/` - Camera calibration matrices for coordinate transformation
-
-### Testing Strategy
-
-The system provides layered testing:
-- `scripts/test_core_pipeline.py` - Basic ingestion→detection→tracking→API flow
-- `scripts/test_full_pipeline.py` - Complete system including ReID and analytics
-- `scripts/benchmark.py` - Performance measurement across all modules
-
-Always run core pipeline test first to verify basic functionality before attempting full system test.
-
-### Video Data Requirements
-
-The system expects video files in `data/` directory:
-- `data/reid0.mp4` - north_gate camera
-- `data/reid1.mp4` - east_aisle camera  
-- `data/reid2.mp4` - west_aisle camera
-- `data/reid3.mp4` - south_exit camera
-
-Or configure RTSP URLs in `configs/cams.yaml` for live camera feeds.
+**Debugging Golden Rule**: If data is missing downstream, trace the field back upstream through each worker in `run_pipeline.py` to see where it was dropped.
 
 ---
+*(Legacy ZMQ architecture information has been removed to avoid confusion)*
 
 # PROJECT MEMORY - Mall Flow 系统关键信息
 
@@ -388,58 +223,132 @@ curl "http://127.0.0.1:8000/healthz"
 4. **可扩展性**: 支持动态添加摄像头和算法
 5. **可观测性**: 完整的日志和调试工具链
 
-## 前端地图可视化系统 (2025-06-23 新增)
+## 前端数据链路与可视化系统 (2025-06-25 更新)
+
+**详细文档**: `docs/FRONTEND_DATA_FLOW.md` - 前端架构完整技术文档
 
 ### 🗺️ 核心功能已完成
+- ✅ **多路视频流**: 5路摄像头实时视频 + 检测框叠加
 - ✅ **楼层平面图集成**: 真实CITIC楼层图作为地图背景
 - ✅ **实时轨迹渲染**: 平滑动画显示人员移动轨迹
 - ✅ **摄像头视野显示**: 可视化摄像头覆盖区域和位置
 - ✅ **重叠区域高亮**: 多摄像头融合区域特殊标注
 - ✅ **区域类型标注**: 大厅、走廊、展厅等功能区域分类
 - ✅ **交互式控制**: 图层开关，参数调节，数据清除
+- ✅ **系统监控**: 实时统计、健康状态、性能指标
 
-### 技术实现要点
-- **坐标系统**: 世界坐标 → 画布坐标的精确缩放转换
-- **多层渲染**: 背景图像 + Canvas叠加 + 摄像头覆盖层
-- **实时更新**: WebSocket数据流 + requestAnimationFrame渲染循环
-- **性能优化**: 轨迹点限制，内存清理，平滑插值
+### 🔄 混合数据获取架构
+```
+后端ZMQ消息流 → FastAPI网关 → 前端展示层
+       ↓             ↓           ↓
+  实时数据处理  → HTTP/WebSocket → 混合渲染策略
+```
+
+#### 数据流频率策略
+- **WebSocket**: 实时轨迹数据推送 (高频)
+- **视频帧**: HTTP轮询，2 FPS (500ms间隔)
+- **检测框**: HTTP轮询，1 FPS (1000ms间隔)  
+- **系统统计**: HTTP定时，10秒间隔
+
+### 📡 关键API端点
+
+#### 实时数据端点
+- `WebSocket /ws` - 轨迹更新、系统状态实时推送
+- `GET /api/cameras/{id}/frame` - JPEG视频帧 (2 FPS)
+- `GET /api/cameras/{id}/detections` - 检测框数据 (1 FPS)
+- `GET /api/stats` - 系统性能统计 (10s间隔)
+
+#### 配置数据端点 (启动时加载)
+- `GET /api/floor-layout` - 楼层布局配置
+- `GET /api/cameras` - 摄像头配置 (含视野多边形)
+- `GET /static/images/citic_map_765x405_cps.png` - 地图资源
+
+### 🎨 Canvas多层渲染系统
+
+#### 视频流 + 检测框叠加
+```html
+<div class="video-container">
+  <img class="video-stream" src="/api/cameras/HallWide/frame" />
+  <canvas class="detection-overlay"></canvas>  <!-- 检测框叠加 -->
+</div>
+```
+
+#### 地图可视化层级 (从底到顶)
+```
+1. 地图背景图像 (CITIC楼层图 765×405)
+2. 区域标注 (大厅、走廊、展厅等)
+3. 摄像头视野范围 (半透明多边形，可切换)
+4. 重叠区域高亮 (融合关键区域，虚线边框)
+5. 历史轨迹线 (平滑路径，50点历史)
+6. 当前人员位置 (实时圆点 + 全局ID标签)
+```
+
+### 🔧 性能优化与内存管理
+
+#### 数据管理策略
+- **轨迹历史**: 最大50点，滑动窗口管理
+- **总跟踪限制**: 最大100人，LRU清理
+- **清理超时**: 30秒无更新自动清理
+- **渲染频率**: 60 FPS Canvas渲染循环
+
+#### 错误处理机制
+- **WebSocket重连**: 指数退避，最多5次重试
+- **HTTP请求重试**: 3次重试，1秒间隔
+- **数据验证**: 完整的JSON格式验证
+- **优雅降级**: 连接失败时切换到轮询模式
+
+### 📊 实时数据格式
+
+#### WebSocket消息格式
+```json
+{
+  "type": "trajectory_update",
+  "timestamp": 1750820000.0,
+  "data": {
+    "global_tracks": [
+      {
+        "global_id": 1001,
+        "world_position": {"x": 245.6, "y": 123.8},
+        "velocity": {"vx": 0.5, "vy": -0.2},
+        "cameras": ["HallWide", "HallSeg"],
+        "confidence": 0.87
+      }
+    ]
+  }
+}
+```
+
+#### 检测数据格式
+```json
+{
+  "camera_id": "HallWide",
+  "global_tracks": [
+    {
+      "global_id": 1001,
+      "bbox": [320, 240, 380, 360],  // [x1,y1,x2,y2]
+      "confidence": 0.87,
+      "world_position": {"x": 245.6, "y": 123.8}
+    }
+  ],
+  "frame_info": {"width": 1280, "height": 720}
+}
+```
+
+### 🗺️ 坐标转换系统
+```javascript
+// 世界坐标 (1000×800) → Canvas坐标 (765×405)
+function worldToCanvas(worldX, worldY) {
+  return {
+    x: (worldX / 1000) * 765,
+    y: (worldY / 800) * 405
+  };
+}
+```
 
 ### 关键文件位置
-- **前端模板**: `mall_flow/api/templates/index.html` - 地图HTML结构
-- **样式文件**: `mall_flow/api/static/css/main.css` - 地图可视化样式
-- **JavaScript**: `mall_flow/api/static/js/main.js` - 地图渲染逻辑
+- **前端模板**: `mall_flow/api/templates/index.html` - 主页HTML结构
+- **样式文件**: `mall_flow/api/static/css/main.css` - 完整CSS样式
+- **JavaScript**: `mall_flow/api/static/js/main.js` - 前端核心逻辑 (1500+ 行)
 - **地图资源**: `mall_flow/api/static/images/citic_map_765x405_cps.png`
 - **布局配置**: `configs/floor_layout.yaml` - 楼层布局和区域定义
 - **摄像头配置**: `configs/cameras_enhanced.yaml` - 包含visibility_polygon
-
-### 前端功能特性
-```javascript
-// 地图显示选项
-- showCameraViews: 摄像头视野开关
-- showZoneAnnotations: 区域标注开关  
-- showOverlapRegions: 重叠区域开关
-- showTrajectoryLines: 轨迹线开关
-- maxTrajectoryLength: 轨迹历史长度控制
-```
-
-### 可视化层级结构
-```
-1. 地图背景图像 (最底层)
-2. 区域标注 (大厅、走廊等)
-3. 摄像头视野范围 (可切换)
-4. 重叠区域高亮 (融合关键区域)
-5. 历史轨迹线 (平滑路径)
-6. 当前人员位置 (实时圆点 + ID标签)
-```
-
-### API端点支持
-- `GET /api/floor-layout` - 获取楼层布局配置
-- `GET /api/cameras` - 获取摄像头配置 (含视野多边形)
-- `GET /static/images/citic_map_765x405_cps.png` - 地图图像资源
-- `WebSocket /ws` - 实时轨迹数据流
-
-### 图例与交互
-- **颜色编码**: 不同区域类型使用标准化颜色方案
-- **虚线样式**: 重叠区域使用橙红色虚线边框特殊标识
-- **动态标签**: 摄像头位置和区域名称实时显示
-- **平滑动画**: 轨迹移动使用线性插值避免跳跃

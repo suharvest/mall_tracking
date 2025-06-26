@@ -1,5 +1,5 @@
 """标定和投影模块"""
 
-from .project import HomographyProjector, ProjectionService, ProjectedDetection
+from .projector import CoordinateProjector
 
-__all__ = ["HomographyProjector", "ProjectionService", "ProjectedDetection"]
+__all__ = ["CoordinateProjector"]

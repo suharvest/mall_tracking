@@ -10,14 +10,15 @@ class MallFlowApp {
         this.personTracks = {}; // { global_id: { x, y, targetX, targetY, lastUpdate: timestamp } }
         this.latest_frames = {}; // { camera_id: { timestamp, frame, width, height } }
         
-        this.maxTrajectoryLength = 50;
+        this.maxTrajectoryLength = 100;  // 增加轨迹历史点数量
         this.maxTotalTracks = 100;  // 限制同时跟踪的最大人数
-        this.inactiveTrackTimeout = 30000; // 30秒后清理不活跃轨迹
+        this.inactiveTrackTimeout = 10000; // 10秒后清理不活跃轨迹
+        this.trajectoryRetentionTime = 5000; // 轨迹保留5秒，即使API中暂时没有
         this.showHeatmap = false;
         this.charts = {};
         this.lastStatsUpdate = 0;  // 限制统计更新频率
         this.statsUpdateInterval = 10000; // 10秒更新一次，降低服务器负载 // 5秒更新一次统计
-        this.frameUpdateInterval = 500; // 500ms更新一次视频帧 (2 FPS) - 降低频率
+        this.frameUpdateInterval = 100; // 100ms更新一次视频帧 (10 FPS) - 提高频率
         this.trajectoryUpdateInterval = 1000; // 1秒更新一次轨迹数据
         this.lastFrameUpdate = {}; // 记录每个摄像头的最后更新时间
         this.maxConcurrentRequests = 1; // 限制并发请求数
@@ -79,7 +80,7 @@ class MallFlowApp {
         // 启动检测数据轮询 (代替WebSocket)
         this.startDetectionPolling();
         
-        // 启动轨迹数据轮询 (代替WebSocket)
+        // 轨迹数据现在通过WebSocket获取，清理旧数据
         this.startTrajectoryPolling();
         
         // 移除测试代码
@@ -258,8 +259,8 @@ class MallFlowApp {
             case 'analytics_update':
                 this.updateAnalyticsData(message.data);
                 break;
-            case 'world_trajectory_update':
-                this.updateWorldTrajectories(message.data);
+            case 'trajectory_update':
+                this.updateTrajectories(message.data);
                 break;
             case 'local_tracks_update':
                 this.updateLocalTracks(message.data);
@@ -302,6 +303,79 @@ class MallFlowApp {
         }
     }
     
+    updateTrajectories(data) {
+        console.log('🗺️ 收到轨迹更新:', data);
+        
+        if (!data.global_tracks) {
+            return;
+        }
+        
+        const now = Date.now();
+        
+        // 更新每个全局轨迹
+        data.global_tracks.forEach(track => {
+            const globalId = track.global_id.toString();
+            const worldPos = track.world_position;
+            
+            // 验证坐标有效性
+            if (!worldPos || typeof worldPos.x !== 'number' || typeof worldPos.y !== 'number') {
+                console.warn(`轨迹 ${globalId} 的坐标无效:`, worldPos);
+                return;
+            }
+            
+            // 转换世界坐标到画布坐标（基于30.6m x 16.2m的实际楼层尺寸）
+            const canvasX = (worldPos.x / 30.6) * 765;  // 765px宽度
+            const canvasY = (worldPos.y / 16.2) * 405;  // 405px高度
+            
+            console.log(`轨迹 ${globalId}: 世界坐标(${worldPos.x.toFixed(2)}, ${worldPos.y.toFixed(2)}) -> 画布坐标(${canvasX.toFixed(0)}, ${canvasY.toFixed(0)})`);
+            
+            // 更新或创建轨迹
+            if (!this.trajectories[globalId]) {
+                this.trajectories[globalId] = {
+                    points: [],
+                    color: this.getTrajectoryColor(parseInt(globalId)),
+                    active: true
+                };
+            }
+            
+            // 添加新点到轨迹历史
+            this.trajectories[globalId].points.push({ x: canvasX, y: canvasY });
+            
+            // 限制轨迹长度
+            if (this.trajectories[globalId].points.length > this.maxTrajectoryLength) {
+                this.trajectories[globalId].points.shift();
+            }
+            
+            // 更新当前位置
+            if (!this.personTracks[globalId]) {
+                this.personTracks[globalId] = {
+                    x: canvasX,
+                    y: canvasY,
+                    targetX: canvasX,
+                    targetY: canvasY,
+                    lastUpdate: now,
+                    active: true,
+                    confidence: track.confidence
+                };
+            } else {
+                this.personTracks[globalId].targetX = canvasX;
+                this.personTracks[globalId].targetY = canvasY;
+                this.personTracks[globalId].lastUpdate = now;
+                this.personTracks[globalId].confidence = track.confidence;
+            }
+        });
+        
+        // 清理过期轨迹
+        if (data.removed_tracks) {
+            data.removed_tracks.forEach(trackId => {
+                const id = trackId.toString();
+                delete this.trajectories[id];
+                delete this.personTracks[id];
+                console.log(`删除轨迹 ${id}`);
+            });
+        }
+    }
+    
     updateWorldTrajectories(data) {
         console.log('🗺️ 收到轨迹更新数据:', data);
         
@@ -310,7 +384,33 @@ class MallFlowApp {
             return;
         }
 
+        // 缓冲式轨迹清理：给轨迹一些时间在API中重新出现
+        const apiTrajectoryIds = new Set(Object.keys(data.trajectories));
         const now = Date.now();
+        
+        Object.keys(this.trajectories).forEach(globalId => {
+            if (!apiTrajectoryIds.has(globalId)) {
+                // 如果轨迹不在API中，标记消失时间，但不立即删除
+                if (!this.personTracks[globalId]) {
+                    this.personTracks[globalId] = { lastUpdate: now, disappearTime: now };
+                } else if (!this.personTracks[globalId].disappearTime) {
+                    this.personTracks[globalId].disappearTime = now;
+                }
+                
+                // 只有超过保留时间才删除
+                if (now - this.personTracks[globalId].disappearTime > this.trajectoryRetentionTime) {
+                    console.log(`🗑️ 轨迹 ${globalId} 超过保留时间(${this.trajectoryRetentionTime}ms)，删除`);
+                    delete this.trajectories[globalId];
+                    delete this.personTracks[globalId];
+                }
+            } else {
+                // 轨迹重新出现，清除消失时间标记
+                if (this.personTracks[globalId] && this.personTracks[globalId].disappearTime) {
+                    console.log(`✅ 轨迹 ${globalId} 重新出现，清除消失标记`);
+                    delete this.personTracks[globalId].disappearTime;
+                }
+            }
+        });
         
         // 处理每个轨迹
         Object.keys(data.trajectories).forEach(globalId => {
@@ -445,11 +545,6 @@ class MallFlowApp {
                 const { bbox, local_track_id, global_id } = track;
                 if (!bbox) return;
 
-                // 调试：输出绘制信息
-                if (cameraId === 'PC') {
-                    console.log(`[绘制] ${cameraId} 轨迹${index}: local_id=${local_track_id}, global_id=${global_id}, bbox=${bbox}`);
-                }
-
                 const [x1, y1, x2, y2] = bbox;
 
                 // Scale bounding box
@@ -457,9 +552,18 @@ class MallFlowApp {
                 const scaledY = y1 * scaleY;
                 const scaledWidth = (x2 - x1) * scaleX;
                 const scaledHeight = (y2 - y1) * scaleY;
+
+                // 调试：输出绘制信息 (更详细)
+                if (cameraId === 'PC' && index === 0) {
+                    console.log(`[绘制] ${cameraId} 轨迹${index}: local_id=${local_track_id}, global_id=${global_id}`);
+                    console.log(`[绘制] bbox原始=[${bbox.join(', ')}]`);
+                    console.log(`[绘制] 缩放后=x:${scaledX.toFixed(1)}, y:${scaledY.toFixed(1)}, w:${scaledWidth.toFixed(1)}, h:${scaledHeight.toFixed(1)}`);
+                    console.log(`[绘制] scaleX=${scaleX.toFixed(3)}, scaleY=${scaleY.toFixed(3)}`);
+                }
                 
                 // Draw bounding box
-                const color = this.getTrajectoryColor(global_id || local_track_id);
+                // 优先使用后端提供的颜色，保持一致性
+                const color = track.color || this.getTrajectoryColor(global_id || local_track_id);
                 overlayCtx.strokeStyle = color;
                 overlayCtx.lineWidth = 2;
                 overlayCtx.strokeRect(scaledX, scaledY, scaledWidth, scaledHeight);
@@ -717,7 +821,13 @@ class MallFlowApp {
     }
 
     updateAndRenderMap() {
-        if (!this.mapCtx || !this.floorLayout) return;
+        if (!this.mapCtx || !this.floorLayout) {
+            console.log('⚠️ 地图渲染跳过：', { 
+                mapCtx: !!this.mapCtx, 
+                floorLayout: !!this.floorLayout 
+            });
+            return;
+        }
 
         const now = Date.now();
         const canvasWidth = this.mapCanvas.width;
@@ -743,14 +853,15 @@ class MallFlowApp {
             track.x += (track.targetX - track.x) * 0.1;
             track.y += (track.targetY - track.y) * 0.1;
 
-            if (!this.trajectories[id]) {
-                this.trajectories[id] = { points: [], color: this.generateTrajectoryColor(id) };
-            }
-            const trajectory = this.trajectories[id];
-            trajectory.points.push({ x: track.x, y: track.y });
+            // 只为现有轨迹添加平滑动画点，不创建新轨迹
+            if (this.trajectories[id]) {
+                const trajectory = this.trajectories[id];
+                // 只有当轨迹存在时，才添加平滑动画点
+                trajectory.points.push({ x: track.x, y: track.y });
 
-            if (trajectory.points.length > this.maxTrajectoryLength) {
-                trajectory.points.shift();
+                if (trajectory.points.length > this.maxTrajectoryLength) {
+                    trajectory.points.shift();
+                }
             }
         });
 
@@ -1019,8 +1130,23 @@ class MallFlowApp {
         
         // 绘制历史轨迹线
         Object.entries(this.trajectories).forEach(([globalId, trajectory]) => {
-            if (!trajectory.points || trajectory.points.length < 2) {
+            if (!trajectory.points || trajectory.points.length < 1) {
                 console.log(`⚠️ 轨迹 ${globalId} 点数不足: ${trajectory.points ? trajectory.points.length : 0}`);
+                return;
+            }
+            
+            // 单点轨迹绘制为圆点
+            if (trajectory.points.length === 1) {
+                const point = trajectory.points[0];
+                console.log(`🔴 绘制单点轨迹 ${globalId} 在: (${point.x.toFixed(1)}, ${point.y.toFixed(1)})`);
+                
+                this.mapCtx.fillStyle = trajectory.color || '#FF6B6B';
+                this.mapCtx.globalAlpha = 0.8;
+                this.mapCtx.beginPath();
+                this.mapCtx.arc(point.x, point.y, 8, 0, 2 * Math.PI);
+                this.mapCtx.fill();
+                this.mapCtx.globalAlpha = 1.0;
+                drawnCount++;
                 return;
             }
             
@@ -1252,6 +1378,13 @@ class MallFlowApp {
                     <span class="stat-value">${Object.keys(this.trajectories).length}</span>
                 </div>
             `;
+            
+            // 更新顶部状态栏的总人数和活跃轨迹
+            const totalPeople = stats.latest_global_tracks || Object.keys(this.trajectories).length;
+            const activeTracks = Object.keys(this.trajectories).filter(id => this.trajectories[id].active !== false).length;
+            
+            document.getElementById('total-people').textContent = totalPeople;
+            document.getElementById('active-tracks').textContent = activeTracks;
         } catch (error) {
             console.error('❌ 更新系统统计失败:', error);
         }
@@ -1279,6 +1412,11 @@ class MallFlowApp {
                 console.log(`[updateLocalTracks] 设置 ${cameraId} 帧尺寸: ${data.frame_width}x${data.frame_height}`);
             } else {
                 console.log(`[updateLocalTracks] ${cameraId} 缺少帧尺寸信息:`, data);
+            }
+            
+            // 强制立即重绘边界框（使用新的尺寸信息）
+            if (videoData.tracks && videoData.tracks.length > 0) {
+                this.drawVideoOverlays();
             }
             
             // 更新轨迹数据，支持tracks和global_tracks
@@ -1318,7 +1456,7 @@ class MallFlowApp {
         console.log('📷 可用摄像头:', Object.keys(this.cameras));
         console.log('🎥 初始化的videoCanvases:', Object.keys(this.videoCanvases));
         
-        // 每500ms轮询一次检测数据
+        // 每100ms轮询一次检测数据 (提高响应性)
         setInterval(async () => {
             const cameraIds = Object.keys(this.cameras);
             for (const cameraId of cameraIds) {
@@ -1326,47 +1464,39 @@ class MallFlowApp {
                     const response = await fetch(`/api/cameras/${cameraId}/detections`);
                     if (response.ok) {
                         const data = await response.json();
+                        // 始终更新轨迹数据，包括空数据（清空旧轨迹）
+                        this.updateLocalTracks({
+                            camera_id: cameraId,
+                            global_tracks: data.global_tracks || [],
+                            timestamp: data.timestamp,
+                            frame_width: data.frame_width,
+                            frame_height: data.frame_height
+                        });
+                        
                         if (data.global_tracks && data.global_tracks.length > 0) {
                             console.log(`📊 轮询到 ${cameraId} 的 ${data.global_tracks.length} 个检测，时间戳: ${data.timestamp}`);
                             console.log(`📊 第一个检测:`, data.global_tracks[0]);
-                            // 将global_tracks转换为tracks格式并调用更新
-                            this.updateLocalTracks({
-                                camera_id: cameraId,
-                                global_tracks: data.global_tracks,
-                                timestamp: data.timestamp,
-                                frame_width: data.frame_width,
-                                frame_height: data.frame_height
-                            });
                         } else {
-                            console.log(`📊 ${cameraId} 没有检测数据:`, data.global_tracks?.length || 'undefined');
+                            console.log(`📊 ${cameraId} 没有检测数据，清空旧轨迹`);
                         }
                     }
                 } catch (error) {
                     console.error(`❌ 轮询摄像头 ${cameraId} 检测数据失败:`, error);
                 }
             }
-        }, 200); // 200ms轮询间隔，提高响应速度
+        }, 100); // 100ms轮询间隔，进一步提高响应速度
     }
     
     startTrajectoryPolling() {
-        console.log('🗺️ 启动轨迹数据轮询');
-        
-        // 每1秒轮询一次轨迹数据 (较低频率)
-        setInterval(async () => {
-            try {
-                const response = await fetch('/api/trajectories');
-                if (response.ok) {
-                    const data = await response.json();
-                    if (data.trajectories && Object.keys(data.trajectories).length > 0) {
-                        console.log(`🗺️ 轮询到 ${Object.keys(data.trajectories).length} 个轨迹`);
-                        // 模拟WebSocket消息格式
-                        this.updateWorldTrajectories(data);
-                    }
-                }
-            } catch (error) {
-                console.error('❌ 轮询轨迹数据失败:', error);
-            }
-        }, 1000); // 1秒轮询间隔
+        console.log('🗺️ 轨迹数据现在通过WebSocket获取，不再使用轮询');
+        // 清理旧的轨迹数据，避免显示过时信息
+        this.clearAllTrajectories();
+    }
+    
+    clearAllTrajectories() {
+        console.log('🧹 清理所有旧轨迹数据');
+        this.trajectories = {};
+        this.personTracks = {};
     }
     
     testBBoxDrawing() {

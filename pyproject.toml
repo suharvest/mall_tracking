@@ -38,6 +38,8 @@ dependencies = [
     "tensorboard>=2.19.0",
     "lapx>=0.5.11.post1",
     "torchreid==0.2.5",
+    "av>=14.4.0",
+    "aiohttp>=3.12.13",
 ]
 
 [project.optional-dependencies]
