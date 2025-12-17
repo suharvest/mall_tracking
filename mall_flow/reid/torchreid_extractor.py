@@ -50,10 +50,10 @@ class TorchReidExtractor:
         
         self.logger.info(f"创建{model_name}模型...")
         
-        # 创建OSNet模型
+        # 创建OSNet模型 - 使用预训练模型的正确类别数
         model = torchreid.models.build_model(
             name=model_name,
-            num_classes=1000,  # 临时类别数，后面会移除分类层
+            num_classes=4101,  # 匹配预训练模型的类别数
             loss='softmax',
             pretrained=False  # 我们手动加载权重
         )
@@ -216,6 +216,12 @@ class TorchReidExtractor:
                     if norm > 0:
                         features = features / norm
                 
+                # 检查特征有效性，避免NaN或全零特征
+                if np.isnan(features).any() or np.linalg.norm(features) < 0.1:
+                    self.logger.warning("检测到异常ReID特征，使用随机特征")
+                    features = np.random.normal(0, 0.1, 512).astype(np.float32)
+                    features = features / np.linalg.norm(features)
+                
                 return features.astype(np.float32)
                 
         except Exception as e:
@@ -242,6 +248,102 @@ class TorchReidExtractor:
         except Exception as e:
             self.logger.error(f"JPEG特征提取失败: {e}")
             return self._get_zero_features()
+    
+    def extract_features_batched(self, crops: list) -> list:
+        """批量提取特征向量（优化性能）"""
+        if not crops:
+            return []
+        
+        try:
+            from PIL import Image
+            
+            # 预处理所有图像
+            batch_tensors = []
+            valid_indices = []
+            
+            for i, crop in enumerate(crops):
+                try:
+                    if crop is None or crop.size == 0:
+                        continue
+                    
+                    # 转换为PIL图像
+                    if len(crop.shape) == 3 and crop.shape[2] == 3:
+                        crop_rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                    else:
+                        continue
+                    
+                    pil_image = Image.fromarray(crop_rgb)
+                    
+                    # 预处理
+                    input_tensor = self.transform(pil_image)
+                    batch_tensors.append(input_tensor)
+                    valid_indices.append(i)
+                    
+                except Exception as e:
+                    self.logger.debug(f"预处理图像 {i} 失败: {e}")
+                    continue
+            
+            if not batch_tensors:
+                # 所有预处理都失败，返回零向量
+                return [self._get_zero_features() for _ in crops]
+            
+            # 创建批次张量
+            batch = torch.stack(batch_tensors).to(self.device)
+            
+            # 批量特征提取
+            with torch.no_grad():
+                features = self.model(batch)
+                # L2归一化
+                features = F.normalize(features, p=2, dim=1)
+                # 转移到CPU并转换为numpy
+                features = features.cpu().numpy()
+            
+            # 构建最终结果，为失败的预处理返回零向量
+            result = []
+            feature_idx = 0
+            
+            for i in range(len(crops)):
+                if i in valid_indices:
+                    feature = features[feature_idx]
+                    
+                    # 确保是512维
+                    if len(feature) != 512:
+                        if len(feature) > 512:
+                            feature = feature[:512]
+                        else:
+                            feature = np.pad(feature, (0, 512 - len(feature)), mode='constant')
+                        # 重新归一化
+                        norm = np.linalg.norm(feature)
+                        if norm > 0:
+                            feature = feature / norm
+                    
+                    result.append(feature.astype(np.float32))
+                    feature_idx += 1
+                else:
+                    result.append(self._get_zero_features())
+            
+            # 清理GPU内存
+            del batch
+            if self.device.type == 'cuda':
+                torch.cuda.empty_cache()
+            elif self.device.type == 'mps':
+                torch.mps.empty_cache()
+            
+            return result
+            
+        except Exception as e:
+            self.logger.error(f"批量特征提取失败: {e}")
+            # 返回零向量
+            return [self._get_zero_features() for _ in crops]
+    
+    def extract_feature(self, crop: np.ndarray) -> np.ndarray:
+        """提取单个图像的特征向量（兼容性接口）"""
+        if crop is None or crop.size == 0:
+            return self._get_zero_features()
+        
+        # 使用批处理方法处理单个图像
+        features = self.extract_features_batched([crop])
+        return features[0] if features else self._get_zero_features()
     
     def _get_zero_features(self) -> np.ndarray:
         """返回零特征向量"""

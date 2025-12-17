@@ -29,7 +29,7 @@ def test_detection_tracking():
     # 初始化YOLO检测器
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     detector = YOLODetector(
-        model_name="yolov8n.pt",
+        model_name="models/yolov8n.pt",
         device=device,
         confidence_threshold=0.25,
         iou_threshold=0.5,

@@ -66,7 +66,7 @@ class AsyncFusionCore:
         
         # 融合参数
         self.max_age = 80  # 最大失踪帧数（10秒@8fps）
-        self.min_hits = 3   # 最小观测次数
+        self.min_hits = 1   # 最小观测次数，降低以便更快看到轨迹
         
         # 最近删除的轨迹（用于避免ID切换）
         self._recently_removed_tracks = []
@@ -164,8 +164,8 @@ class AsyncFusionCore:
                 cost = cost_matrix[obs_idx, track_idx]
                 score = 1.0 - cost
                 
-                # 平衡关联阈值，既避免错误合并又允许合理的跨摄像头关联
-                if score > 0.5:  # 平衡值
+                # 调整关联阈值，降低ID切换概率
+                if score > 0.3:  # 降低阈值，减少ID切换
                     obs = observations[obs_idx]
                     track_id = track_ids[track_idx]
                     matched_pairs.append((obs, track_id))
@@ -198,19 +198,25 @@ class AsyncFusionCore:
         
         spatial_score = 1.0 - (distance / self.max_distance)
         
-        # 2. 特征相似度分数
+        # 2. 特征相似度分数 - 更稳定的方法
         feature_score = 0.0
         if obs.feature is not None and track.global_id in self.observation_history:
-            # 获取历史特征
-            history_features = [h.feature for h in self.observation_history[track.global_id] if h.feature is not None]
+            # 获取最近的历史特征（不用平均，减少噪声）
+            history_features = [h.feature for h in self.observation_history[track.global_id][-3:] if h.feature is not None]
             if history_features:
-                # 与历史特征的平均值进行比较，以获得更稳定的相似度
-                avg_feature = np.mean(history_features, axis=0)
-                avg_feature /= np.linalg.norm(avg_feature) # 归一化
+                # 与最近几个特征比较，取最大相似度（更稳定）
+                max_similarity = 0.0
+                for hist_feat in history_features:
+                    if hist_feat is not None:
+                        # 确保特征已归一化
+                        norm_obs = obs.feature / (np.linalg.norm(obs.feature) + 1e-8)
+                        norm_hist = hist_feat / (np.linalg.norm(hist_feat) + 1e-8)
+                        similarity = np.dot(norm_obs, norm_hist)
+                        max_similarity = max(max_similarity, similarity)
                 
-                similarity = np.dot(obs.feature, avg_feature)
-                if similarity > self.feature_threshold:
-                    feature_score = (similarity - self.feature_threshold) / (1.0 - self.feature_threshold)
+                # 降低特征阈值，给单摄稳定性更多权重
+                if max_similarity > 0.65:  # 降低阈值
+                    feature_score = (max_similarity - 0.65) / (1.0 - 0.65)
 
         # 3. 检查local_track_id是否一致
         is_local_id_consistent = False
@@ -220,20 +226,24 @@ class AsyncFusionCore:
             if latest_obs_in_cam and latest_obs_in_cam.local_track_id == obs.local_track_id:
                 is_local_id_consistent = True
 
-        # 4. 根据场景计算最终分数
+        # 4. 根据场景计算最终分数 - 优先保证单摄稳定性
         if is_local_id_consistent:
             # 场景A: 单摄稳定跟踪。local_id没变，基本就是同一个人。
-            # 主要依赖空间距离，给予高分。
-            return 0.9 * spatial_score + 0.1  # 确保分数很高
+            # 极大权重给空间距离，几乎忽略特征变化
+            base_score = 0.98 * spatial_score + 0.02
+            # 如果特征也匹配，给小幅加分
+            if feature_score > 0.1:
+                base_score = min(1.0, base_score + 0.01)
+            return base_score
         else:
             # 场景B: 跨摄像头关联 或 单摄ID切换（重捕获）。
-            # 这种情况必须严重依赖特征相似度。
-            if feature_score > 0.2: # 特征必须有一定程度的匹配
-                # 权重：特征占60%，空间占40%
-                return feature_score * 0.6 + spatial_score * 0.4
+            # 需要特征匹配，但不要过于严格
+            if feature_score > 0.1:  # 降低特征要求
+                # 权重：空间50%，特征50%
+                return feature_score * 0.5 + spatial_score * 0.5
             else:
-                # 如果特征不匹配，很可能是另一个人，只给一个很低的空间分，避免错误关联。
-                return spatial_score * 0.1
+                # 如果特征完全不匹配，给很低分但不是0
+                return spatial_score * 0.05
     
     async def _update_track(self, global_id: int, obs: AsyncCameraObservation):
         """更新现有轨迹 - 使用卡尔曼滤波器"""

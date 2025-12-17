@@ -85,7 +85,7 @@ def run_tracking_test(stage, frame, model, tracker_config_path):
 def main():
     # --- 配置 ---
     video_path = Path("../citic-mtmc-dataset/capture1/PC.mp4")
-    model_path = Path("yolov8n.pt")
+    model_path = Path("models/yolov8n.pt")
     tracker_config_path = Path("configs/bytetrack_custom.yaml")
     
     print("--- 开始分阶段诊断追踪问题 ---")

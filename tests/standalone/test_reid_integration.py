@@ -10,7 +10,7 @@ import zmq
 from pathlib import Path
 
 # 添加项目路径
-sys.path.append(str(Path(__file__).parent.parent))
+sys.path.append(str(Path(__file__).parent.parent.parent))
 
 from mall_flow.reid.service import (
     ReIDService, 

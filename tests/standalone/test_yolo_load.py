@@ -17,7 +17,7 @@ print(f"使用设备: {device}")
 try:
     # 测试加载YOLOv8n模型
     print("正在加载YOLOv8n模型...")
-    model = YOLO("yolov8n.pt")
+    model = YOLO("models/yolov8n.pt")
     print("✅ YOLO模型加载成功")
     
     # 测试模型

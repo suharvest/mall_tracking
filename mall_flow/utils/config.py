@@ -110,9 +110,9 @@ class ConfigManager:
         return self._fusion_config
     
     def get_yolo_model(self) -> str:
-        """获取YOLO模型名称"""
+        """获取YOLO模型路径"""
         # 尝试从主摄像头配置文件中获取
-        return self.camera_config.get("yolo_model", "yolov8n.pt")
+        return self.camera_config.get("yolo_model", "models/yolov8n.pt")
 
     def reload(self) -> None:
         """重新加载配置"""

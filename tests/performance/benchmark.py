@@ -66,7 +66,7 @@ class BenchmarkRunner:
         
         # 初始化检测器 (现在包含ByteTrack)
         self.detector = YOLODetector(
-            model_name="yolov8n.pt",
+            model_name="models/yolov8n.pt",
             device=torch.device("cpu"),
             confidence_threshold=0.4,
             iou_threshold=0.45,
@@ -244,7 +244,7 @@ class BenchmarkRunner:
         # 初始化所有组件
         if not self.detector:
             self.detector = YOLODetector(
-                model_name="yolov8n.pt",
+                model_name="models/yolov8n.pt",
                 device=torch.device("cpu"),
                 confidence_threshold=0.4,
                 iou_threshold=0.45,

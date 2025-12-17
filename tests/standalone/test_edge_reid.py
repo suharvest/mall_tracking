@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 # 添加项目路径
-sys.path.append(str(Path(__file__).parent.parent))
+sys.path.append(str(Path(__file__).parent.parent.parent))
 
 from mall_flow.reid.edge_extractor import EdgeReIDExtractor, EdgeReIDQuantized, benchmark_edge_models
 

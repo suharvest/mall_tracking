@@ -20,9 +20,9 @@ def test_detector_init():
         print(f"置信度阈值: {confidence}")
         
         # 默认使用yolov8n模型
-        model_name = "yolov8n.pt"
+        model_name = "models/yolov8n.pt"
         print(f"模型名称: {model_name}")
-        
+
         # 检查模型文件是否存在
         if os.path.exists(model_name):
             print(f"✅ 模型文件存在: {model_name}")

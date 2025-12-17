@@ -1,15 +1,21 @@
+# Data and media files
 data/
-asset/
+*.avi
+*.jpg
+*.jpeg
+*.png
+*.mp4
+
+# Python bytecode
 *.pyc
-*.log
 __pycache__/
-mall_flow/utils/__pycache__/__init__.cpython-312.pyc
-mall_flow/utils/__pycache__/logger.cpython-312.pyc
-benchmark_results.json
-mall_flow/utils/__pycache__/__init__.cpython-312.pyc
-mall_flow/utils/__pycache__/logger.cpython-312.pyc
-mall_flow/utils/__pycache__/logger.cpython-312.pyc
-mall_flow/utils/__pycache__/__init__.cpython-312.pyc
+
+# Logs and debug output
+*.log
+/logs/*
+/debug/logs/*
+!/logs/.gitkeep
+*.pid
 
 # IDE / Editor specific
 .idea/
@@ -20,30 +26,22 @@ mall_flow/utils/__pycache__/__init__.cpython-312.pyc
 # macOS specific
 .DS_Store
 
-# Outputs
-*.pyc
-__pycache__/
-/logs/*
-/debug/logs/*
-!/logs/.gitkeep
-*.avi
-*.jpg
-*.jpeg
-*.png
-*.mp4
-*.pid
-
 # Virtual environment
 .venv/
 venv/
 env/
 .env
 
-# Model files (if large and downloaded separately)
-*.pt
-*.pth
-*.weights
+# Model files (large, downloaded separately)
+models/*.pt
+models/*.pth
+models/*.weights
+models/reid/*.pth
+!models/.gitkeep
 
-# Datasets
+# Datasets (external)
 citic-mtmc-dataset/
+
+# Build artifacts
+benchmark_results.json
 mall_flow/utils/__pycache__/config.cpython-312.pyc

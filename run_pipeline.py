@@ -124,7 +124,7 @@ class AsyncPipeline:
         
         config = self.camera_config[camera_id]
         url = config["url"]
-        target_fps = min(config.get("fps", 10), 8)  # 限制最大8fps避免过载
+        target_fps = min(config.get("fps", 10), 6)  # 降低到6fps减少负载和卡顿
         frame_interval = 1.0 / target_fps
         
         self.logger.info(f"启动摄像头 {camera_id}: {url} @ {target_fps}fps")
@@ -239,7 +239,14 @@ class AsyncPipeline:
         
         try:
             # 加载YOLO模型
-            device = torch.device(config_manager.env_config.get("REMOTE_TORCH_DEVICE", "cpu"))
+            device_str = config_manager.env_config.get("REMOTE_TORCH_DEVICE", "cpu")
+            # 确保MPS可用
+            if device_str == "mps" and not torch.backends.mps.is_available():
+                self.logger.warning("MPS不可用，使用CPU")
+                device_str = "cpu"
+            device = torch.device(device_str)
+            self.logger.info(f"YOLO将使用设备: {device}")
+            
             confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
             iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
             
@@ -249,8 +256,8 @@ class AsyncPipeline:
             # 为每个摄像头创建对应的检测器
             for camera_id in self.camera_ids:
                 model_key = self.camera_config[camera_id].get("model_key", "yolov8n")
-                model_name = f"{model_key}.pt"
-                
+                model_name = f"models/{model_key}.pt"
+
                 if model_key not in detectors:
                     self.logger.info(f"加载YOLO模型 {model_name}")
                     detectors[model_key] = YOLODetector(
@@ -356,10 +363,15 @@ class AsyncPipeline:
     async def reid_feature_worker(self):
         """异步ReID特征提取工作器"""
         try:
-            from mall_flow.reid.extractor import FeatureExtractor
+            from mall_flow.reid.torchreid_extractor import TorchReidExtractor
             
-            # 初始化特征提取器 
-            extractor = FeatureExtractor()
+            # 使用torchreid的OSNet特征提取器（完整加载预训练模型）
+            device = config_manager.env_config.get("REID_DEVICE", "mps")
+            extractor = TorchReidExtractor(
+                model_name="osnet_x0_5",
+                model_path="models/reid/osnet_x0_5_msmt17_combineall_256x128.pth",
+                device=device
+            )
             
             self.logger.info("ReID特征提取工作器已启动")
             

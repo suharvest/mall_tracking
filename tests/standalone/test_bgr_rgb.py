@@ -24,7 +24,7 @@ def test_color_format():
     print(f"Original frame shape: {frame.shape}")
     
     # Load YOLO model
-    model = YOLO("yolov8n.pt")
+    model = YOLO("models/yolov8n.pt")
     
     # Test with original BGR format (OpenCV default)
     print("\n--- Testing with BGR format (OpenCV default) ---")

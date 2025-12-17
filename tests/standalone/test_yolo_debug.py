@@ -36,7 +36,7 @@ def test_yolo_detection():
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     print(f"Using device: {device}")
     
-    model = YOLO("yolov8n.pt")
+    model = YOLO("models/yolov8n.pt")
     
     # Test with very low confidence
     confidence_thresholds = [0.01, 0.05, 0.1, 0.15, 0.3, 0.5]

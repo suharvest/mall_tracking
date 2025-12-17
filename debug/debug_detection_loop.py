@@ -18,7 +18,7 @@ def test_detection_loop():
     
     device = torch.device("cpu")
     detector = YOLODetector(
-        model_name="yolov8n.pt",
+        model_name="models/yolov8n.pt",
         device=device,
         confidence_threshold=0.25,  # 降低置信度阈值
         iou_threshold=0.45,

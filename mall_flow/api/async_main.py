@@ -224,19 +224,25 @@ class PipelineAPIGateway:
         }
     
     def get_latest_frame_jpeg(self, camera_id: str) -> Optional[bytes]:
-        """获取最新帧的JPEG数据"""
+        """获取最新帧的JPEG数据 - 添加缓存机制避免卡顿"""
         if not self.pipeline or camera_id not in self.pipeline.latest_frames:
             return None
         
         frame_packet = self.pipeline.latest_frames[camera_id]
+        
+        # 检查帧是否太旧（超过2秒则跳过，避免显示过时帧）
+        current_time = time.time()
+        if current_time - frame_packet.timestamp > 2.0:
+            self.logger.debug(f"跳过过时帧: {camera_id}, 时间差: {current_time - frame_packet.timestamp:.1f}s")
+            return None
         
         # 将numpy数组编码为JPEG
         try:
             # 确保是BGR格式
             frame_bgr = frame_packet.frame
             if len(frame_bgr.shape) == 3 and frame_bgr.shape[2] == 3:
-                # 编码为JPEG
-                encode_param = [cv2.IMWRITE_JPEG_QUALITY, 80]
+                # 降低JPEG质量以提高编码速度，减少卡顿
+                encode_param = [cv2.IMWRITE_JPEG_QUALITY, 60]  # 从80降到60
                 ret, jpeg_buffer = cv2.imencode('.jpg', frame_bgr, encode_param)
                 
                 if ret and jpeg_buffer is not None:
@@ -566,6 +572,24 @@ async def get_camera_detections(camera_id: str):
             "frame_info": {"width": 1280, "height": 720},
             "timestamp": time.time()
         })
+
+
+@app.get("/api/global-tracks")
+async def get_global_tracks():
+    """获取当前的全局轨迹数据（用于测试）"""
+    if not gateway.pipeline or not gateway.pipeline.latest_global_tracks:
+        return JSONResponse(content={
+            "global_tracks": [],
+            "timestamp": time.time()
+        })
+    
+    fusion_update = gateway.pipeline.latest_global_tracks
+    return JSONResponse(content={
+        "global_tracks": fusion_update.global_tracks,
+        "timestamp": fusion_update.timestamp,
+        "removed_tracks": fusion_update.removed_tracks,
+        "fusion_info": fusion_update.fusion_info
+    })
 
 
 @app.get("/api/trajectories")

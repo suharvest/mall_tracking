@@ -156,7 +156,7 @@ mall_tracking/
 │   ├── api/async_main.py         # FastAPI应用和API网关
 │   ├── ingest/async_cam_ingest.py # V2: 异步摄像头采集逻辑
 │   ├── detect/async_yolo.py      # V2: 异步YOLO检测逻辑
-│   ├── reid/extractor.py         # V2: 特征提取器
+│   ├── reid/torchreid_extractor.py # V2: OSNet特征提取器
 │   ├── fusion/async_service.py   # V2: 异步融合服务
 │   └── utils/                    # 工具模块
 ├── configs/                      # 配置文件

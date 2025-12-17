@@ -25,7 +25,7 @@ import random
 import numpy as np
 
 # 将项目根目录添加到Python路径，以导入mall_flow模块
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from mall_flow.detect.yolo import YOLODetector
 from mall_flow.utils import get_logger
@@ -183,4 +183,4 @@ def run_test_pipeline(video_path: str, model_path: str):
 #     run_test_pipeline(args.video_path, args.model_path) 
 
 if __name__ == "__main__":
-    run_test_pipeline("/Users/harvest/project/mall_tracking/data/reid3.mp4", "/Users/harvest/project/mall_tracking/yolov8n.pt") 
+    run_test_pipeline("/Users/harvest/project/mall_tracking/data/reid3.mp4", "/Users/harvest/project/mall_tracking/models/yolov8n.pt") 
