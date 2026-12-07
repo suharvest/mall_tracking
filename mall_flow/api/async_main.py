@@ -115,14 +115,24 @@ class WebSocketManager:
         duration = time.time() - start_time
         # self.logger.info(f"Broadcast finished in {duration:.4f} seconds.")
 
-        # 检查结果并断开失败的连接
+        # 检查结果并异步关闭且立即移除失败的连接，避免阻塞广播主循环
         for connection, result in zip(connection_list, results):
             if isinstance(result, Exception):
-                client_info = f"{connection.client.host}:{connection.client.port}"
+                client_info = (
+                    f"{connection.client.host}:{connection.client.port}"
+                    if connection.client else "unknown"
+                )
                 self.logger.warning(
-                    f"WebSocket sending to {client_info} failed after {duration:.4f}s. Disconnecting. Error: {result}"
+                    f"WebSocket sending to {client_info} failed after {duration:.4f}s. Closing. Error: {result}"
                 )
                 self.disconnect(connection)
+                asyncio.create_task(self._safe_close(connection))
+
+    async def _safe_close(self, websocket: WebSocket) -> None:
+        try:
+            await asyncio.wait_for(websocket.close(code=1011), timeout=0.5)
+        except Exception:
+            pass
 
     async def _send_with_timeout(self, websocket: WebSocket, message: str):
         """带超时发送消息"""
@@ -159,11 +169,20 @@ class PipelineAPIGateway:
         # Rate limiting for broadcasts
         self.last_broadcast_time = 0
         self.min_broadcast_interval = 0.05  # 50ms = 20 FPS max broadcast rate
+
+        # 每次设置流水线使用流水线自身的跨进程唯一代际（若无则生成完整UUID）
+        import uuid as _uuid
+        self.pipeline_epoch: str = _uuid.uuid4().hex
+        self._inflight_broadcast_task: Optional[asyncio.Task] = None
     
     def set_pipeline(self, pipeline):
-        """设置流水线引用"""
+        """设置流水线引用，并取消旧代际在途WS广播"""
         self.pipeline = pipeline
-        self.logger.info("流水线引用已设置")
+        import uuid as _uuid
+        self.pipeline_epoch = getattr(pipeline, "epoch", None) or _uuid.uuid4().hex
+        if self._inflight_broadcast_task and not self._inflight_broadcast_task.done():
+            self._inflight_broadcast_task.cancel()
+        self.logger.info(f"流水线引用已设置 (epoch={self.pipeline_epoch})")
     
     async def start_websocket_broadcaster(self):
         """启动WebSocket广播器"""
@@ -173,44 +192,58 @@ class PipelineAPIGateway:
         
         self.logger.info("启动WebSocket广播器")
         
-        while self.pipeline.running:
+        while self.pipeline and self.pipeline.running:
             try:
-                # 等待融合队列中的更新
-                if self.pipeline.fusion_queue:
+                # 在等待前绑定当前队列与代际，防止切换pipeline后将旧消息打上新epoch或操作错队列
+                pipe = self.pipeline
+                q = pipe.fusion_queue
+                epoch = self.pipeline_epoch
+                if q:
                     try:
-                        fusion_update = await asyncio.wait_for(
-                            self.pipeline.fusion_queue.get(),
-                            timeout=1.0
-                        )
-                        
-                        # 转换为前端兼容格式
-                        message_data = self._format_trajectory_update(fusion_update)
-                        message_json = json.dumps(message_data)
-                        
-                        # 广播给所有WebSocket连接
-                        await self.websocket_manager.broadcast(message_json)
-                        self.websocket_broadcasts += 1
-                        
-                        self.pipeline.fusion_queue.task_done()
-                        
+                        fusion_update = await asyncio.wait_for(q.get(), timeout=1.0)
+                        try:
+                            if self.pipeline is not pipe or self.pipeline_epoch != epoch:
+                                continue
+                            message_data = self._format_trajectory_update(fusion_update, epoch=epoch)
+                            message_json = json.dumps(message_data)
+                            task = asyncio.create_task(self.websocket_manager.broadcast(message_json))
+                            self._inflight_broadcast_task = task
+                            try:
+                                await task
+                                if self.pipeline is pipe and self.pipeline_epoch == epoch:
+                                    self.websocket_broadcasts += 1
+                            except asyncio.CancelledError:
+                                # 仅当由 set_pipeline 切换代际触发取消时继续循环；外部关停取消则立即向上传播
+                                if self.pipeline is not pipe or self.pipeline_epoch != epoch:
+                                    self.logger.debug(f"取消旧代际 {epoch} 的在途WS广播")
+                                    continue
+                                raise
+                            finally:
+                                if self._inflight_broadcast_task is task:
+                                    self._inflight_broadcast_task = None
+                        finally:
+                            q.task_done()
                     except asyncio.TimeoutError:
-                        # 超时，继续下一轮
                         continue
+                else:
+                    await asyncio.sleep(0.2)
                         
             except Exception as e:
                 self.logger.error(f"WebSocket广播器异常: {e}")
                 await asyncio.sleep(1)
     
-    def _format_trajectory_update(self, fusion_update) -> Dict[str, Any]:
+    def _format_trajectory_update(self, fusion_update, epoch: Optional[str] = None) -> Dict[str, Any]:
         """格式化轨迹更新为前端兼容格式"""
         return {
             "type": "trajectory_update",
             "timestamp": fusion_update.timestamp,
+            "epoch": epoch or self.pipeline_epoch,
+            "seq": getattr(fusion_update, "seq", 0),
             "data": {
                 "global_tracks": [
                     {
                         "global_id": track.get("global_id"),
-                        "world_position": track.get("world_position", {"x": 0, "y": 0}),
+                        "world_position": track.get("world_position"),
                         "velocity": track.get("velocity", {"vx": 0, "vy": 0}),
                         "cameras": track.get("cameras", []),
                         "confidence": track.get("confidence", 0.0),
@@ -219,6 +252,7 @@ class PipelineAPIGateway:
                     for track in fusion_update.global_tracks
                 ],
                 "removed_tracks": fusion_update.removed_tracks,
+                "fusion_info": fusion_update.fusion_info,
                 "id_mapping": {f"{k[0]}-{k[1]}": v for k, v in fusion_update.id_mapping.items()},
             }
         }
@@ -230,10 +264,11 @@ class PipelineAPIGateway:
         
         frame_packet = self.pipeline.latest_frames[camera_id]
         
-        # 检查帧是否太旧（超过2秒则跳过，避免显示过时帧）
-        current_time = time.time()
-        if current_time - frame_packet.timestamp > 2.0:
-            self.logger.debug(f"跳过过时帧: {camera_id}, 时间差: {current_time - frame_packet.timestamp:.1f}s")
+        # 检查帧是否太旧（统一使用单调时钟比较，避免系统时间回拨误判）
+        current_mono = time.monotonic()
+        frame_mono_ts = getattr(frame_packet, "wall_timestamp", 0.0) or frame_packet.timestamp
+        if current_mono - frame_mono_ts > 2.0:
+            self.logger.debug(f"跳过过时帧: {camera_id}, 时间差: {current_mono - frame_mono_ts:.1f}s")
             return None
         
         # 将numpy数组编码为JPEG
@@ -269,8 +304,11 @@ class PipelineAPIGateway:
         min_distance = float('inf')
         
         for track in self.pipeline.latest_global_tracks.global_tracks:
-            track_x = track["world_position"]["x"]
-            track_y = track["world_position"]["y"]
+            wp = track.get("world_position")
+            if not wp:
+                continue
+            track_x = wp["x"]
+            track_y = wp["y"]
             
             distance = ((det_x - track_x)**2 + (det_y - track_y)**2)**0.5
             
@@ -296,8 +334,13 @@ class PipelineAPIGateway:
             return {
                 "camera_id": camera_id,
                 "global_tracks": [],
-                "frame_info": {"width": 1280, "height": 720},
-                "timestamp": time.time()
+                "frame_info": {
+                    "width": detection_packet.width if detection_packet else 1280,
+                    "height": detection_packet.height if detection_packet else 720,
+                },
+                "timestamp": detection_packet.timestamp if detection_packet else 0.0,
+                "epoch": self.pipeline_epoch,
+                "seq": getattr(detection_packet, "seq", 0) if detection_packet else 0,
             }
         
         # 使用来自流水线的ID映射缓存
@@ -336,7 +379,9 @@ class PipelineAPIGateway:
             },
             "frame_width": detection_packet.width,
             "frame_height": detection_packet.height,
-            "timestamp": detection_packet.timestamp
+            "timestamp": detection_packet.timestamp,
+            "epoch": self.pipeline_epoch,
+            "seq": getattr(detection_packet, "seq", 0),
         }
     
     def get_stats(self) -> Dict[str, Any]:
@@ -424,12 +469,50 @@ async def lifespan(app: FastAPI):
 # 创建FastAPI应用
 app = FastAPI(lifespan=lifespan)
 
-# CORS中间件
+# CORS中间件：默认仅允许本机回环来源，可通过 ALLOWED_ORIGINS 环境变量覆盖（逗号分隔）
+import os as _os
+from urllib.parse import urlparse as _urlparse
+
+_raw_origins = _os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:8000,http://127.0.0.1:8000,http://localhost:3000,http://127.0.0.1:3000",
+)
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
+
+import re as _re
+_ORIGIN_RE = _re.compile(
+    r"\Ahttps?://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?\Z",
+    _re.ASCII,
+)
+
+
+def _is_origin_allowed(
+    origin: Optional[str], host_header: Optional[str], expected_scheme: str = "http"
+) -> bool:
+    if origin is None:
+        return True  # 非浏览器客户端（CLI/健康检查）无 Origin 头
+    m = _ORIGIN_RE.match(origin)
+    if not m:
+        return False  # 拒绝空字符串、尾随换行、带路径/参数/userinfo/畸形 Origin
+    if m.group(1) is not None and not (1 <= int(m.group(1)) <= 65535):
+        return False
+    try:
+        parsed = _urlparse(origin)
+    except ValueError:
+        return False
+    if "*" in ALLOWED_ORIGINS or origin in ALLOWED_ORIGINS:
+        return True
+    if host_header and parsed.scheme == expected_scheme and parsed.netloc == host_header:
+        return True
+    return False
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -488,9 +571,15 @@ async def debug_projections():
         # 获取检测数据样本
         for camera_id in list(gateway.pipeline.latest_detections.keys())[:2]:
             detection_packet = gateway.pipeline.latest_detections[camera_id]
+            sample_dets = []
+            for d in detection_packet.detections[:1]:
+                dc = d.copy()
+                if isinstance(dc.get("world_covariance"), np.ndarray):
+                    dc["world_covariance"] = dc["world_covariance"].tolist()
+                sample_dets.append(dc)
             debug_info["detection_data_sample"][camera_id] = {
                 "detection_count": len(detection_packet.detections),
-                "sample_detection": detection_packet.detections[:1] if detection_packet.detections else []
+                "sample_detection": sample_dets,
             }
             
         return debug_info
@@ -523,26 +612,42 @@ async def get_cameras():
 
 @app.get("/api/floor-layout")
 async def get_floor_layout():
-    """获取楼层布局配置"""
+    """获取楼层布局配置（与当前活跃流水线代际共享同一份 resolved_bounds）"""
     try:
+        config_manager.reload()
         layout = config_manager.get_floor_layout()
-        return layout
+        if layout and (layout.get("map_info") or layout.get("dimensions") or layout.get("bounds") or layout.get("real_world_bounds")):
+            if gateway.pipeline and getattr(gateway.pipeline, "world_bounds", None):
+                min_x, min_y, max_x, max_y = gateway.pipeline.world_bounds
+            else:
+                min_x, min_y, max_x, max_y = config_manager.get_resolved_floor_bounds()
+            out = dict(layout)
+            out["resolved_bounds"] = {
+                "min_x": min_x,
+                "min_y": min_y,
+                "max_x": max_x,
+                "max_y": max_y,
+            }
+            return out
     except Exception:
-        # 返回默认布局
-        return {
-            "map_info": {
-                "width": 765,
-                "height": 405,
-                "scale": 25.0,  # 25像素/米
-                "real_world_bounds": {
-                    "min_x": 0, "max_x": 30.6,
-                    "min_y": 0, "max_y": 16.2
-                }
-            },
-            "zones": [],
-            "overlap_regions": [],
-            "reference_points": []
-        }
+        pass
+
+    # 返回默认布局并显式标记降级，前端可先渲染默认底图并继续重试
+    return {
+        "degraded": True,
+        "map_info": {
+            "width": 765,
+            "height": 405,
+            "scale": 25.0,  # 25像素/米
+            "real_world_bounds": {
+                "min_x": 0, "max_x": 30.6,
+                "min_y": 0, "max_y": 16.2
+            }
+        },
+        "zones": [],
+        "overlap_regions": [],
+        "reference_points": []
+    }
 
 
 @app.get("/api/cameras/{camera_id}/frame")
@@ -554,7 +659,7 @@ async def get_camera_frame(camera_id: str):
     if jpeg_data:
         return Response(content=jpeg_data, media_type="image/jpeg")
     else:
-        return Response(status_code=404, media_type="image/jpeg")
+        return Response(status_code=204)
 
 
 @app.get("/api/cameras/{camera_id}/detections")
@@ -570,7 +675,9 @@ async def get_camera_detections(camera_id: str):
             "camera_id": camera_id,
             "global_tracks": [],
             "frame_info": {"width": 1280, "height": 720},
-            "timestamp": time.time()
+            "timestamp": 0.0,
+            "epoch": gateway.pipeline_epoch,
+            "seq": 0,
         })
 
 
@@ -580,13 +687,17 @@ async def get_global_tracks():
     if not gateway.pipeline or not gateway.pipeline.latest_global_tracks:
         return JSONResponse(content={
             "global_tracks": [],
-            "timestamp": time.time()
+            "timestamp": 0.0,
+            "epoch": gateway.pipeline_epoch,
+            "seq": 0,
         })
     
     fusion_update = gateway.pipeline.latest_global_tracks
     return JSONResponse(content={
         "global_tracks": fusion_update.global_tracks,
         "timestamp": fusion_update.timestamp,
+        "epoch": gateway.pipeline_epoch,
+        "seq": getattr(fusion_update, "seq", 0),
         "removed_tracks": fusion_update.removed_tracks,
         "fusion_info": fusion_update.fusion_info
     })
@@ -623,22 +734,14 @@ async def get_trajectories():
         else:
             continue
             
-        # 世界坐标转换为像素坐标
-        # 实际楼层尺寸: 30.6m × 16.2m
-        # 地图尺寸: 765px × 405px
-        # 比例: 765/30.6 = 25px/m, 405/16.2 = 25px/m
-        
-        # 限制世界坐标在合理范围内
-        world_x = max(0, min(world_x, 30.6))
-        world_y = max(0, min(world_y, 16.2))
-        
-        # 转换为像素坐标
-        map_x = world_x * 25  # 25像素/米
-        map_y = world_y * 25  # 25像素/米
-        
-        # 确保坐标在画布范围内
-        map_x = max(0, min(map_x, 765))
-        map_y = max(0, min(map_y, 405))
+        # 使用统一解析的楼层世界坐标边界映射到地图像素坐标
+        min_x, min_y, max_x, max_y = config_manager.get_resolved_floor_bounds()
+        bw = max(1e-3, max_x - min_x)
+        bh = max(1e-3, max_y - min_y)
+        world_x = max(min_x, min(float(world_x), max_x))
+        world_y = max(min_y, min(float(world_y), max_y))
+        map_x = max(0.0, min(((world_x - min_x) / bw) * 765.0, 765.0))
+        map_y = max(0.0, min(((world_y - min_y) / bh) * 405.0, 405.0))
         
         trajectories[str(global_id)] = {
             "points": [{"x": map_x, "y": map_y}],
@@ -656,15 +759,27 @@ async def get_trajectories():
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """主WebSocket端点"""
+    origin_list = websocket.headers.getlist("origin")
+    if len(origin_list) > 1:
+        await websocket.close(code=1008)
+        return
+    origin = origin_list[0] if origin_list else None
+    host = websocket.headers.get("host")
+    proto = "https" if websocket.url.scheme == "wss" else "http"
+    if not _is_origin_allowed(origin, host, expected_scheme=proto):
+        await websocket.close(code=1008)
+        return
+
     await gateway.websocket_manager.connect(websocket)
     try:
         while True:
             # 保持连接开放
             await websocket.receive_text()
     except WebSocketDisconnect:
-        gateway.websocket_manager.disconnect(websocket)
+        pass
     except Exception as e:
         gateway.logger.error(f"WebSocket异常: {e}")
+    finally:
         gateway.websocket_manager.disconnect(websocket)
 
 

@@ -3,100 +3,138 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Mall Flow - 实时人流追踪系统</title>
+    <title data-i18n="app.title">多摄像头轨迹融合控制台</title>
+    <link rel="stylesheet" href="/static/css/tokens.css">
     <link rel="stylesheet" href="/static/css/main.css">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
-    <div class="container">
-        <header class="header">
-            <h1>🏢 Mall Flow - 实时人流追踪系统</h1>
-            <div class="status-indicators">
-                <div class="status-item">
-                    <span class="status-dot" id="connection-status"></span>
-                    <span>连接状态</span>
-                </div>
-                <div class="status-item">
-                    <span class="status-value" id="total-people">0</span>
-                    <span>总人数</span>
-                </div>
-                <div class="status-item">
-                    <span class="status-value" id="active-tracks">0</span>
-                    <span>活跃轨迹</span>
-                </div>
-            </div>
-        </header>
-
-        <div class="main-content">
-            <!-- 视频流区域 -->
-            <div class="video-section">
-                <h2>📹 实时视频流</h2>
-                <div class="video-grid" id="video-grid">
-                    <!-- 视频流将通过JavaScript动态生成 -->
-                </div>
-            </div>
-
-            <!-- 地图轨迹区域 -->
-            <div class="map-section">
-                <h2>🗺️ CITIC楼层实时轨迹地图</h2>
-                <div class="map-container">
-                    <div class="map-wrapper">
-                        <!-- 背景地图图像 -->
-                        <img id="floor-map-image" src="/static/images/citic_map_765x405_cps.png" alt="CITIC楼层图" />
-                        <!-- 轨迹绘制画布 -->
-                        <canvas id="trajectory-map" width="765" height="405"></canvas>
-                        <!-- 摄像头覆盖区域画布 -->
-                        <canvas id="camera-overlay" width="765" height="405"></canvas>
-                    </div>
-                    <div class="map-controls">
-                        <button id="clear-trajectories" class="btn">清除轨迹</button>
-                        <button id="toggle-heatmap" class="btn">热力图</button>
-                        <button id="toggle-cameras" class="btn">摄像头视野</button>
-                        <button id="toggle-zones" class="btn">区域标注</button>
-                        <button id="toggle-overlaps" class="btn">重叠区域</button>
-                        <label>
-                            轨迹长度: <input type="range" id="trajectory-length" min="10" max="100" value="50">
-                        </label>
-                        <label>
-                            <input type="checkbox" id="show-trajectories" checked> 显示轨迹线
-                        </label>
-                    </div>
-                    <div class="map-legend">
-                        <h4>图例</h4>
-                        <div class="legend-item"><div class="legend-color hall"></div>大厅区域</div>
-                        <div class="legend-item"><div class="legend-color corridor"></div>走廊通道</div>
-                        <div class="legend-item"><div class="legend-color showroom"></div>展示厅</div>
-                        <div class="legend-item"><div class="legend-color escalator"></div>扶梯区</div>
-                        <div class="legend-item"><div class="legend-color outside"></div>室外区域</div>
-                        <div class="legend-item"><div class="legend-color overlap"></div>多摄像头融合区</div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- 分析统计区域 -->
-            <div class="analytics-section">
-                <h2>📊 实时分析</h2>
-                <div class="analytics-grid">
-                    <div class="metric-card">
-                        <h3>人流量统计</h3>
-                        <canvas id="flow-chart" width="400" height="200"></canvas>
-                    </div>
-                    <div class="metric-card">
-                        <h3>热点区域</h3>
-                        <div id="hotspots-list"></div>
-                    </div>
-                    <div class="metric-card">
-                        <h3>驻留事件</h3>
-                        <div id="residence-events"></div>
-                    </div>
-                    <div class="metric-card">
-                        <h3>系统状态</h3>
-                        <div id="system-stats"></div>
-                    </div>
-                </div>
-            </div>
+    <header class="app-header">
+        <div class="app-brand">
+            <h1 class="app-title" data-i18n="app.title">多摄像头轨迹融合控制台</h1>
+            <span class="app-subtitle" data-i18n="app.subtitle">YOLO 检测 · Re-ID 特征 · 全局 ID 融合</span>
         </div>
-    </div>
+        <div class="app-header-status">
+            <span class="status-group">
+                <span class="status-label" data-i18n="status.pipeline">流水线</span>
+                <span id="pipeline-badge" class="sc-status-badge sc-status-disabled" data-i18n="state.unknown">未知</span>
+            </span>
+            <span class="status-group">
+                <span class="status-label" data-i18n="status.realtime">实时通道</span>
+                <span id="ws-badge" class="sc-status-badge sc-status-disabled" data-i18n="state.connecting">连接中</span>
+            </span>
+            <button id="lang-toggle" class="btn btn-ghost" type="button" aria-label="Switch language">EN</button>
+        </div>
+    </header>
+
+    <main class="app-content">
+        <section class="kpi-row" aria-label="KPI">
+            <div class="kpi-card">
+                <span class="kpi-label" data-i18n="kpi.activeTracks">活跃目标</span>
+                <span class="kpi-value sc-tabular" id="kpi-active">0</span>
+            </div>
+            <div class="kpi-card">
+                <span class="kpi-label" data-i18n="kpi.confirmed">已确认轨迹</span>
+                <span class="kpi-value sc-tabular" id="kpi-confirmed">–</span>
+            </div>
+            <div class="kpi-card">
+                <span class="kpi-label" data-i18n="kpi.located">有地面坐标</span>
+                <span class="kpi-value sc-tabular" id="kpi-located">0</span>
+            </div>
+            <div class="kpi-card">
+                <span class="kpi-label" data-i18n="kpi.reidOnly">纯特征接力</span>
+                <span class="kpi-value sc-tabular" id="kpi-reid">0</span>
+            </div>
+            <div class="kpi-card">
+                <span class="kpi-label" data-i18n="kpi.crossMerges">跨摄像头合并</span>
+                <span class="kpi-value sc-tabular" id="kpi-merges">–</span>
+            </div>
+            <div class="kpi-card">
+                <span class="kpi-label" data-i18n="kpi.latency">融合耗时</span>
+                <span class="kpi-value sc-tabular"><span id="kpi-latency">–</span><small class="kpi-unit">ms</small></span>
+            </div>
+        </section>
+
+        <section class="layout-main">
+            <article class="card card-video">
+                <header class="card-header">
+                    <h2 class="card-title" data-i18n="video.title">实时视频</h2>
+                    <span class="card-extra sc-tabular" id="camera-summary"></span>
+                </header>
+                <div class="video-grid" id="video-grid"></div>
+                <p class="empty-hint" id="video-empty" hidden data-i18n="video.empty">未配置摄像头</p>
+            </article>
+
+            <article class="card card-map">
+                <header class="card-header">
+                    <h2 class="card-title" data-i18n="map.title">楼层轨迹</h2>
+                    <div class="map-toolbar" role="group">
+                        <button class="btn btn-toggle" type="button" data-toggle="trails" aria-pressed="true" data-i18n="map.trails">轨迹线</button>
+                        <button class="btn btn-toggle" type="button" data-toggle="zones" aria-pressed="true" data-i18n="map.zones">区域</button>
+                        <button class="btn btn-toggle" type="button" data-toggle="cameras" aria-pressed="false" data-i18n="map.cameras">摄像头视野</button>
+                        <button class="btn btn-toggle" type="button" data-toggle="overlaps" aria-pressed="false" data-i18n="map.overlaps">融合重叠区</button>
+                        <label class="range-field">
+                            <span data-i18n="map.trailLength">轨迹长度</span>
+                            <input type="range" id="trail-length" min="10" max="200" value="60">
+                        </label>
+                        <button class="btn" type="button" id="clear-trails" data-i18n="map.clear">清除轨迹</button>
+                    </div>
+                </header>
+                <div class="map-stage">
+                    <canvas id="floor-canvas" width="765" height="405"></canvas>
+                    <div class="map-hint" id="map-hint" hidden></div>
+                </div>
+                <div class="map-legend" id="map-legend"></div>
+            </article>
+        </section>
+
+        <section class="layout-bottom">
+            <article class="card card-tracks">
+                <header class="card-header">
+                    <h2 class="card-title" data-i18n="tracks.title">全局目标</h2>
+                    <span class="card-extra sc-tabular" id="tracks-count"></span>
+                </header>
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th data-i18n="tracks.id">全局 ID</th>
+                                <th data-i18n="tracks.cameras">摄像头</th>
+                                <th data-i18n="tracks.position">位置 (m)</th>
+                                <th data-i18n="tracks.speed">速度 (m/s)</th>
+                                <th data-i18n="tracks.confidence">置信度</th>
+                                <th data-i18n="tracks.state">状态</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tracks-body"></tbody>
+                    </table>
+                    <p class="empty-hint" id="tracks-empty" data-i18n="tracks.empty">暂无目标</p>
+                </div>
+            </article>
+
+            <article class="card card-trend">
+                <header class="card-header">
+                    <h2 class="card-title" data-i18n="trend.title">实时趋势</h2>
+                    <div class="trend-legend">
+                        <span class="legend-dot legend-people"></span><span data-i18n="trend.people">人数</span>
+                        <span class="legend-dot legend-latency"></span><span data-i18n="trend.latency">融合耗时 (ms)</span>
+                    </div>
+                </header>
+                <canvas id="trend-canvas" class="trend-canvas" width="600" height="220"></canvas>
+            </article>
+
+            <article class="card card-telemetry">
+                <header class="card-header">
+                    <h2 class="card-title" data-i18n="fusion.title">融合质量</h2>
+                    <span id="latency-badge" class="sc-status-badge sc-status-disabled" data-i18n="state.noData">无数据</span>
+                </header>
+                <dl class="kv-list" id="fusion-list"></dl>
+                <header class="card-header card-header-sub">
+                    <h2 class="card-title" data-i18n="system.title">设备与服务</h2>
+                </header>
+                <dl class="kv-list" id="system-list"></dl>
+            </article>
+        </section>
+    </main>
 
     <script src="/static/js/main.js"></script>
 </body>
