@@ -1,0 +1,12 @@
+backend: pytorch
+device: cpu
+reid_device: cpu
+detector_input_size: 640
+detector_models:
+  default: models/yolov8n.pt
+  yolov8n: models/yolov8n.pt
+  yolov8s: models/yolov8s.pt
+  yolo11n: models/yolo11n.pt
+reid_model_path: models/reid/osnet_x0_5_msmt17_combineall_256x128.pth
+reid_input_size: [256, 128]
+reid_dim: 512

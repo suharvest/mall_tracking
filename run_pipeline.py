@@ -30,6 +30,8 @@ class FramePacket:
     width: int
     height: int
     fps: float
+    wall_timestamp: float = 0.0  # 采集时的单调时钟(time.monotonic)，用于JPEG接口帧龄判断
+    media_pts: float = 0.0       # 原始媒体PTS（单独保留，不参与多路混跑墙钟比较）
 
 
 @dataclass 
@@ -42,6 +44,7 @@ class DetectionPacket:
     detections: List[Dict[str, Any]]  # 检测结果
     width: int
     height: int
+    seq: int = 0
 
 
 @dataclass
@@ -65,14 +68,35 @@ class GlobalTrackUpdate:
     removed_tracks: List[int]
     fusion_info: Dict[str, Any]
     id_mapping: Dict[Tuple[str, int], int] # (camera_id, local_id) -> global_id
+    seq: int = 0
 
 
 class AsyncPipeline:
     """异步流水线管理器"""
     
-    def __init__(self):
+    def __init__(self, backend: Optional[str] = None, board: Optional[str] = None):
+        import os
+        import uuid
         self.logger = get_logger("async_pipeline")
         self.running = False
+        self.epoch: str = uuid.uuid4().hex
+        self.world_bounds: Tuple[float, float, float, float] = config_manager.get_resolved_floor_bounds()
+        self._fusion_seq_counter: int = 0
+        self._det_seq_counters: Dict[str, int] = {}
+        _ = config_manager.env_config
+        cli_norm = (backend or "").strip().lower()
+        env_norm = (os.getenv("INFERENCE_BACKEND") or "").strip().lower()
+        eff_backend = cli_norm or env_norm
+        if eff_backend and eff_backend not in ("tensorrt", "rknn", "auto"):
+            raise ValueError(
+                f"run_pipeline.py 仅支持 opt-in 后端 tensorrt|rknn|auto（PyTorch 默认路径无需 --backend），实际: {eff_backend!r}"
+            )
+        board_norm = (board or "").strip() or (os.getenv("BOARD") or "").strip()
+        self.backend_arg = cli_norm or None
+        self.board_arg = board_norm or None
+        self._use_backend_bundle = bool(eff_backend or board_norm)
+        self.backend_bundle = None
+        self.optin_trackers: Dict[str, Any] = {}
         
         # 队列配置 - 使用合理的队列大小避免内存爆炸
         self.queue_maxsize = 3  # 减小队列大小，避免积压
@@ -130,7 +154,8 @@ class AsyncPipeline:
         self.logger.info(f"启动摄像头 {camera_id}: {url} @ {target_fps}fps")
         
         frame_number = 0
-        last_time = time.time()
+        last_time = time.monotonic()
+        last_capture_ts = 0.0
         
         container = None
         
@@ -151,12 +176,12 @@ class AsyncPipeline:
                         # 硬件加速失败，使用软件解码
                         pass
                 
-                # 处理视频中的每一帧
+                # 处理视频中的每一帧（全链路统一使用单调时钟 time.monotonic()，media_pts单独保留）
                 for frame in container.decode(video_stream):
                     if not self.running:
                         break
                     
-                    current_time = time.time()
+                    current_time = time.monotonic()
                     
                     # 帧率控制 - 更精确的时间控制
                     time_elapsed = current_time - last_time
@@ -168,16 +193,25 @@ class AsyncPipeline:
                     
                     # 转换为numpy数组 (BGR格式)
                     frame_array = frame.to_ndarray(format='bgr24')
+                    media_pts = (
+                        float(frame.pts * video_stream.time_base)
+                        if (frame.pts is not None and video_stream.time_base is not None)
+                        else 0.0
+                    )
+                    capture_ts = max(current_time, last_capture_ts + 1e-4)
+                    last_capture_ts = capture_ts
                     
                     # 创建帧数据包
                     frame_packet = FramePacket(
                         camera_id=camera_id,
-                        timestamp=current_time,
+                        timestamp=capture_ts,
                         frame_number=frame_number,
                         frame=frame_array,
                         width=frame_array.shape[1],
                         height=frame_array.shape[0],
-                        fps=target_fps
+                        fps=target_fps,
+                        wall_timestamp=current_time,
+                        media_pts=media_pts,
                     )
                     
                     # 尝试放入队列，如果队列满了则清理旧帧
@@ -232,41 +266,67 @@ class AsyncPipeline:
         
         self.logger.info(f"摄像头 {camera_id} 帧生成器停止")
 
+    def initialize_backends(self) -> None:
+        """显式指定 --backend/--board 时，在启动工作器前 fail-closed 初始化推理后端与局部跟踪器"""
+        if not self._use_backend_bundle:
+            return
+        from mall_flow.backends import create_backend_bundle
+        from mall_flow.detect.local_tracker import LocalTracker
+
+        confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
+        iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
+        self.backend_bundle = create_backend_bundle(
+            camera_configs=self.camera_config,
+            backend=self.backend_arg,
+            board=self.board_arg,
+            confidence=confidence,
+            iou_threshold=iou_threshold,
+        )
+        try:
+            self.optin_trackers = {cam_id: LocalTracker() for cam_id in self.camera_ids}
+        except Exception:
+            self.backend_bundle.close()
+            self.backend_bundle = None
+            raise
+        self.logger.info(f"多平台推理后端初始化成功: {self.backend_bundle.backend_name}")
+
     async def detection_worker(self):
         """异步检测工作器 - 多模型路由"""
-        from mall_flow.detect.yolo import YOLODetector
-        import torch
-        
         try:
-            # 加载YOLO模型
-            device_str = config_manager.env_config.get("REMOTE_TORCH_DEVICE", "cpu")
-            # 确保MPS可用
-            if device_str == "mps" and not torch.backends.mps.is_available():
-                self.logger.warning("MPS不可用，使用CPU")
-                device_str = "cpu"
-            device = torch.device(device_str)
-            self.logger.info(f"YOLO将使用设备: {device}")
-            
-            confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
-            iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
-            
-            # 创建检测器映射 - 支持多模型
-            detectors = {}
-            
-            # 为每个摄像头创建对应的检测器
-            for camera_id in self.camera_ids:
-                model_key = self.camera_config[camera_id].get("model_key", "yolov8n")
-                model_name = f"models/{model_key}.pt"
+            if self._use_backend_bundle and self.backend_bundle is not None:
+                trackers = self.optin_trackers
+                detectors = self.backend_bundle.detectors
+                use_bundle = True
+            else:
+                from mall_flow.detect.yolo import YOLODetector
+                import torch
+                use_bundle = False
+                device_str = config_manager.env_config.get("REMOTE_TORCH_DEVICE", "cpu")
+                if device_str == "mps" and not torch.backends.mps.is_available():
+                    self.logger.warning("MPS不可用，使用CPU")
+                    device_str = "cpu"
+                device = torch.device(device_str)
+                self.logger.info(f"YOLO将使用设备: {device}")
 
-                if model_key not in detectors:
-                    self.logger.info(f"加载YOLO模型 {model_name}")
-                    detectors[model_key] = YOLODetector(
+                confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
+                iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
+
+                detectors = {}
+
+                for camera_id in self.camera_ids:
+                    model_key = self.camera_config[camera_id].get("model_key", "yolov8n")
+                    model_name = f"models/{model_key}.pt"
+                    self.logger.info(f"为摄像头 {camera_id} 加载独立YOLO+ByteTrack实例: {model_name}")
+                    det = YOLODetector(
                         model_name=model_name,
                         device=device,
                         confidence_threshold=confidence,
                         iou_threshold=iou_threshold,
                         target_classes=[0]  # person class
                     )
+                    # 预热初始化ByteTrack，避免后启动的摄像头重置进程共享BaseTrack._count
+                    det.track(np.zeros((64, 64, 3), dtype=np.uint8))
+                    detectors[camera_id] = det
             
             self.logger.info("检测工作器已启动")
             
@@ -288,21 +348,22 @@ class AsyncPipeline:
                             break
                 
                 try:
-                    # 根据摄像头选择模型
-                    model_key = self.camera_config[frame_packet.camera_id].get("model_key", "yolov8n")
-                    detector = detectors[model_key]
-                    
-                    # 执行检测和跟踪
-                    results = detector.track(frame_packet.frame)
-                    
-                    # 提取检测结果
-                    tracks_data = detector.extract_tracks(
-                        results, 
-                        frame_packet.camera_id, 
-                        frame_packet.timestamp,
-                        frame_packet.width,
-                        frame_packet.height
-                    )
+                    # 使用摄像头专属检测器实例（独立局部跟踪状态）
+                    detector = detectors[frame_packet.camera_id]
+                    if use_bundle:
+                        tracker = trackers[frame_packet.camera_id]
+                        boxes = detector.detect(frame_packet.frame, conf_thresh=tracker.track_low_thresh)
+                        tracks = tracker.update(boxes, frame_packet.timestamp)
+                        tracks_data = {"tracks": tracks}
+                    else:
+                        results = detector.track(frame_packet.frame)
+                        tracks_data = detector.extract_tracks(
+                            results,
+                            frame_packet.camera_id,
+                            frame_packet.timestamp,
+                            frame_packet.width,
+                            frame_packet.height,
+                        )
                     
                     # 恢复投影功能：检测结果立即投影到世界坐标
                     detections_with_world = []
@@ -315,24 +376,33 @@ class AsyncPipeline:
                     for track in tracks_data.get("tracks", []):
                         bbox = track.get("bbox", [0, 0, 0, 0])
                         
-                        # 投影到世界坐标（米为单位）
-                        world_pos = self.projector.project_to_world(bbox, frame_packet.camera_id)
+                        # 投影到世界坐标并传播单应性雅可比协方差
+                        proj = self.projector.project_with_covariance(
+                            bbox,
+                            frame_packet.camera_id,
+                            confidence=track.get("confidence", 1.0),
+                            frame_width=frame_packet.width,
+                            frame_height=frame_packet.height,
+                        )
                         
-                        # 处理投影结果
-                        if world_pos:
-                            track_with_world = track.copy()
+                        track_with_world = track.copy()
+                        track_with_world["local_track_id"] = track.get("local_track_id", 0)
+                        if proj is not None:
+                            world_pos, cov_world, obs_quality = proj
                             track_with_world["world_position"] = {"x": world_pos[0], "y": world_pos[1]}
-                            track_with_world["local_track_id"] = track.get("local_track_id", 0)
-                            detections_with_world.append(track_with_world)
+                            track_with_world["world_covariance"] = cov_world
+                            track_with_world["observation_quality"] = obs_quality
                         else:
-                            # 投影失败，仍然保留检测但标记world_position为None
-                            track_with_world = track.copy()
                             track_with_world["world_position"] = None
-                            track_with_world["local_track_id"] = track.get("local_track_id", 0)
-                            detections_with_world.append(track_with_world)
+                            track_with_world["world_covariance"] = None
+                            # 无世界坐标（纯Re-ID模式）时保留检测置信度，不误杀外观特征更新
+                            track_with_world["observation_quality"] = float(track.get("confidence", 0.8))
                             self.logger.debug(f"投影失败: {frame_packet.camera_id}, bbox: {bbox}")
+                        detections_with_world.append(track_with_world)
                     
-                    # 创建检测数据包（包含世界坐标）
+                    # 创建检测数据包（发布时分配不可变单调序号）
+                    det_seq = self._det_seq_counters.get(frame_packet.camera_id, 0) + 1
+                    self._det_seq_counters[frame_packet.camera_id] = det_seq
                     detection_packet = DetectionPacket(
                         camera_id=frame_packet.camera_id,
                         timestamp=frame_packet.timestamp,
@@ -340,7 +410,8 @@ class AsyncPipeline:
                         frame=frame_packet.frame,  # 保留原始帧
                         detections=detections_with_world,
                         width=frame_packet.width,
-                        height=frame_packet.height
+                        height=frame_packet.height,
+                        seq=det_seq,
                     )
                     
                     # 放入检测队列
@@ -363,15 +434,18 @@ class AsyncPipeline:
     async def reid_feature_worker(self):
         """异步ReID特征提取工作器"""
         try:
-            from mall_flow.reid.torchreid_extractor import TorchReidExtractor
-            
-            # 使用torchreid的OSNet特征提取器（完整加载预训练模型）
-            device = config_manager.env_config.get("REID_DEVICE", "mps")
-            extractor = TorchReidExtractor(
-                model_name="osnet_x0_5",
-                model_path="models/reid/osnet_x0_5_msmt17_combineall_256x128.pth",
-                device=device
-            )
+            if self._use_backend_bundle and self.backend_bundle is not None:
+                extractor = self.backend_bundle.reid_extractor
+                extract_batch_fn = extractor.extract_batch
+            else:
+                from mall_flow.reid.torchreid_extractor import TorchReidExtractor
+                device = config_manager.env_config.get("REID_DEVICE", "mps")
+                extractor = TorchReidExtractor(
+                    model_name="osnet_x0_5",
+                    model_path="models/reid/osnet_x0_5_msmt17_combineall_256x128.pth",
+                    device=device
+                )
+                extract_batch_fn = extractor.extract_features_batched
             
             self.logger.info("ReID特征提取工作器已启动")
             
@@ -404,7 +478,7 @@ class AsyncPipeline:
 
                     # Perform batched feature extraction if there are valid crops
                     if crops_to_process:
-                        features_list = extractor.extract_features_batched(crops_to_process)
+                        features_list = extract_batch_fn(crops_to_process)
                         
                         for i, detection in enumerate(valid_detections):
                             detection_with_feature = detection.copy()
@@ -436,106 +510,122 @@ class AsyncPipeline:
 
 
     async def fusion_worker(self):
-        """异步融合工作器"""
+        """异步融合工作器（固定时间窗聚合，避免逐帧单路直融导致时序错位）"""
         try:
-            from mall_flow.fusion.async_service import AsyncFusionCore
-            from mall_flow.fusion.async_service import AsyncCameraObservation
-            
-            # 初始化完整融合器（使用更严格的参数）
-            fusion = AsyncFusionCore(
-                max_distance=1.5,       # 1.5米内认为是同一人（更严格）
-                feature_threshold=0.75  # ReID特征相似度阈值（更严格）
+            from mall_flow.fusion.async_service import (
+                AsyncCameraObservation,
+                AsyncFusionCore,
+                AsyncFusionResult,
+                AsyncFusionService,
             )
-            
-            self.logger.info("完整融合工作器已启动")
-            
-            while self.running:
-                # 直接从特征队列获取数据
-                feature_packet = await self.feature_queue.get()
-                
+
+            adjacent_map = {
+                cid: cfg.get("adjacent_cameras", [])
+                for cid, cfg in self.camera_config.items()
+            }
+            import os
+            adjacent_map = {
+                cid: cfg.get("adjacent_cameras", [])
+                for cid, cfg in self.camera_config.items()
+            }
+            adjacent_map = {
+                cid: cfg.get("adjacent_cameras", [])
+                for cid, cfg in self.camera_config.items()
+            }
+            world_bounds = self.world_bounds
+            fusion_cfg = config_manager.fusion_config
+            fusion_core = AsyncFusionCore(
+                max_distance=float(os.getenv("FUSION_MAX_DISTANCE", fusion_cfg.get("max_position_error", 1.5))),
+                feature_threshold=float(os.getenv("FUSION_FEATURE_THRESHOLD", fusion_cfg.get("reid_threshold", 0.65))),
+                spatial_weight=float(fusion_cfg.get("spatial_weight", 0.65)),
+                appearance_weight=float(fusion_cfg.get("appearance_weight", 0.35)),
+                min_hits=int(fusion_cfg.get("track_min_length", 3)),
+                max_speed=float(fusion_cfg.get("max_speed", 3.0)),
+                world_bounds=world_bounds,
+                adjacent_cameras=adjacent_map,
+            )
+
+            async def _on_fusion_result(fusion_result: AsyncFusionResult):
+                global_tracks = [
+                    {
+                        "global_id": track.global_id,
+                        "world_position": (
+                            {"x": track.world_position[0], "y": track.world_position[1]}
+                            if track.world_position is not None else None
+                        ),
+                        "velocity": {"vx": track.velocity[0], "vy": track.velocity[1]},
+                        "cameras": track.cameras,
+                        "confidence": track.confidence,
+                        "age": track.age,
+                        "hit_streak": track.hit_streak,
+                    }
+                    for track in fusion_result.global_tracks
+                ]
+
+                self._fusion_seq_counter += 1
+                fusion_update = GlobalTrackUpdate(
+                    timestamp=fusion_result.timestamp,
+                    global_tracks=global_tracks,
+                    removed_tracks=fusion_result.removed_tracks,
+                    fusion_info=fusion_result.fusion_info,
+                    id_mapping=fusion_result.id_mapping,
+                    seq=self._fusion_seq_counter,
+                )
+
+                self.latest_global_tracks = fusion_update
+                # 使用融合核心的完整活跃映射替换缓存，避免过期/合并后的旧ID残留
+                self.id_mapping_cache = dict(fusion_result.id_mapping)
+
                 try:
-                    # 处理观测数据（特征数据包包含检测+特征）
-                    observations = []
-                    for detection in feature_packet.detections:
-                        # 从检测数据中获取世界坐标（在检测工作器中已经计算）
-                        world_pos = detection.get("world_position")
-                        if world_pos:
-                            # 转换世界坐标格式
+                    await asyncio.wait_for(self.fusion_queue.put(fusion_update), timeout=0.01)
+                except asyncio.TimeoutError:
+                    self.logger.debug("融合队列满，跳过广播")
+
+            fusion_service = AsyncFusionService(
+                fusion_interval=0.1,
+                fusion_core=fusion_core,
+                on_result=_on_fusion_result,
+                clock_domain="monotonic",
+            )
+            await fusion_service.start()
+            self.logger.info("时间窗异步融合工作器已启动 (interval=0.1s)")
+
+            try:
+                while self.running:
+                    feature_packet = await self.feature_queue.get()
+                    try:
+                        observations = []
+                        for detection in feature_packet.detections:
+                            world_pos = detection.get("world_position")
                             if isinstance(world_pos, dict):
                                 world_position = [world_pos["x"], world_pos["y"]]
                             else:
                                 world_position = world_pos
-                            
-                            # 过滤异常坐标（CITIC楼层范围：30.6×16.2米）
-                            if (0 <= world_position[0] <= 30.6 and 
-                                0 <= world_position[1] <= 16.2):
-                                
-                                obs = AsyncCameraObservation(
+
+                            observations.append(
+                                AsyncCameraObservation(
                                     camera_id=feature_packet.camera_id,
                                     local_track_id=detection["local_track_id"],
                                     timestamp=feature_packet.timestamp,
                                     bbox=detection["bbox"],
                                     world_position=world_position,
-                                    feature=detection.get("feature"),  # ReID特征
+                                    feature=detection.get("feature"),
                                     confidence=detection["confidence"],
-                                    class_name=detection.get("class_name", "person")
+                                    class_name=detection.get("class_name", "person"),
+                                    quality=detection.get("observation_quality", 1.0),
+                                    world_covariance=detection.get("world_covariance"),
                                 )
-                                observations.append(obs)
-                            else:
-                                self.logger.warning(
-                                    f"过滤异常世界坐标: {world_position} from {feature_packet.camera_id}"
-                                )
-                    
-                    if observations:
-                        self.logger.debug(f"处理 {len(observations)} 个观测，来自 {feature_packet.camera_id}")
-                    
-                    # 执行异步融合
-                    fusion_result = await fusion.process_observations(observations)
-                    
-                    # 转换融合结果为全局轨迹格式
-                    global_tracks = []
-                    for track in fusion_result.global_tracks:
-                        global_tracks.append({
-                            "global_id": track.global_id,
-                            "world_position": {"x": track.world_position[0], "y": track.world_position[1]},
-                            "velocity": {"vx": track.velocity[0], "vy": track.velocity[1]},
-                            "cameras": track.cameras,
-                            "confidence": track.confidence,
-                            "age": track.age,
-                            "hit_streak": track.hit_streak
-                        })
-                    
-                    # 创建全局轨迹更新包
-                    fusion_update = GlobalTrackUpdate(
-                        timestamp=fusion_result.timestamp,
-                        global_tracks=global_tracks,
-                        removed_tracks=fusion_result.removed_tracks,
-                        fusion_info=fusion_result.fusion_info,
-                        id_mapping=fusion_result.id_mapping, # 传递映射
-                    )
-                    
-                    # 更新全局轨迹缓存
-                    self.latest_global_tracks = fusion_update
-                    # 更新ID映射缓存
-                    self.id_mapping_cache.update(fusion_result.id_mapping)
-                    
-                    if global_tracks:
-                        self.logger.info(f"融合生成 {len(global_tracks)} 个全局轨迹, 映射了 {len(fusion_result.id_mapping)} 个ID")
-                    
-                    # 放入融合队列用于WebSocket广播
-                    try:
-                        await asyncio.wait_for(
-                            self.fusion_queue.put(fusion_update), 
-                            timeout=0.01
-                        )
-                    except asyncio.TimeoutError:
-                        self.logger.debug("融合队列满，跳过广播")
-                    
-                except Exception as e:
-                    self.logger.error(f"融合处理异常: {e}", exc_info=True)
-                finally:
-                    self.feature_queue.task_done()
-                    
+                            )
+
+                        if observations:
+                            await fusion_service.add_observations(observations)
+                    except Exception as e:
+                        self.logger.error(f"融合入队异常: {e}", exc_info=True)
+                    finally:
+                        self.feature_queue.task_done()
+            finally:
+                await fusion_service.stop()
+
         except Exception as e:
             self.logger.error(f"融合工作器严重异常: {e}", exc_info=True)
 
@@ -553,16 +643,20 @@ class AsyncPipeline:
 
     async def start_api_server(self):
         """启动FastAPI服务器"""
+        import os
         import uvicorn
-        
+
         # 将流水线引用注入到API网关
         api_gateway.set_pipeline(self)
-        
+
+        api_host = os.getenv("API_HOST", "127.0.0.1")
+        api_port = int(os.getenv("API_PORT", "8000"))
+
         # 在后台运行uvicorn
         config = uvicorn.Config(
             app=fastapi_app,
-            host="127.0.0.1",
-            port=8000,
+            host=api_host,
+            port=api_port,
             log_level="info"
         )
         server = uvicorn.Server(config)
@@ -571,76 +665,76 @@ class AsyncPipeline:
         server_task = asyncio.create_task(server.serve(), name="api_server")
         self.tasks.append(server_task)
         
-        self.logger.info("API服务器已启动: http://127.0.0.1:8000")
+        self.logger.info(f"API服务器已启动: http://{api_host}:{api_port}")
 
     async def start(self):
         """启动异步流水线"""
-        self.running = True
-        
-        # 1. 创建队列
-        await self.setup_queues()
-        
-        # 2. 启动帧生成器
-        await self.start_frame_generators()
-        
-        # 3. 启动工作器
-        await self.start_workers()
-        
-        # 4. 启动API服务器
-        await self.start_api_server()
-        
-        self.logger.info("🎉 异步流水线启动完成")
+        try:
+            self.initialize_backends()
+            self.running = True
+            await self.setup_queues()
+            await self.start_frame_generators()
+            await self.start_workers()
+            await self.start_api_server()
+            self.logger.info("🎉 异步流水线启动完成")
+        except Exception:
+            await self.stop()
+            raise
 
     async def stop(self):
-        """停止异步流水线"""
+        """停止异步流水线并幂等释放后端资源"""
         self.running = False
-        
+
         self.logger.info("停止异步流水线...")
-        
-        # 取消所有任务
+
         for task in self.tasks:
             task.cancel()
-        
-        # 等待任务完成
+
         if self.tasks:
             await asyncio.gather(*self.tasks, return_exceptions=True)
-        
+
+        if self.backend_bundle is not None:
+            self.backend_bundle.close()
+
         self.logger.info("异步流水线已停止")
 
 
 async def main():
     """主函数"""
-    # 设置日志
+    import argparse
+    import signal
+
+    parser = argparse.ArgumentParser(description="Mall Flow Async Pipeline")
+    parser.add_argument("--backend", type=str, choices=["tensorrt", "rknn", "auto"], default=None, help="opt-in: tensorrt | rknn | auto")
+    parser.add_argument("--board", type=str, default=None, help="boards/<name>.yaml")
+    args = parser.parse_args()
+
     setup_logging("INFO")
     logger = get_logger("main")
-    
-    # 创建流水线
-    pipeline = AsyncPipeline()
-    
-    # 设置信号处理
+
+    pipeline = AsyncPipeline(backend=args.backend, board=args.board)
+
     def signal_handler():
         logger.info("收到停止信号")
         asyncio.create_task(pipeline.stop())
-    
-    # 注册信号处理器
-    import signal
+
     signal.signal(signal.SIGINT, lambda s, f: signal_handler())
     signal.signal(signal.SIGTERM, lambda s, f: signal_handler())
-    
+
+    exit_code = 0
     try:
-        # 启动流水线
         await pipeline.start()
-        
-        # 保持运行
         while pipeline.running:
             await asyncio.sleep(1)
-            
     except KeyboardInterrupt:
         logger.info("收到键盘中断")
     except Exception as e:
-        logger.error(f"流水线运行异常: {e}", exc_info=True)
+        logger.error(f"流水线启动或运行异常: {e}", exc_info=True)
+        exit_code = 1
     finally:
         await pipeline.stop()
+    if exit_code:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

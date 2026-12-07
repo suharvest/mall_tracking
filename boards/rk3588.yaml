@@ -1,0 +1,12 @@
+backend: rknn
+device: npu
+reid_device: npu
+detector_input_size: 640
+detector_models:
+  default: models/yolo11n_rk3588.rknn
+  yolov8n: models/yolov8n_rk3588.rknn
+  yolov8s: models/yolov8s_rk3588.rknn
+  yolo11n: models/yolo11n_rk3588.rknn
+reid_model_path: models/reid/osnet_x0_5_rk3588.rknn
+reid_input_size: [256, 128]
+reid_dim: 512

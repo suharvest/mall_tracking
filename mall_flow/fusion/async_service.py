@@ -1,331 +1,695 @@
-"""异步多摄像头融合服务"""
+"""通用异步多摄像头轨迹融合服务"""
 
 import asyncio
 import time
-from typing import List, Dict, Optional, Any, AsyncGenerator, Tuple
-import numpy as np
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .simple_fusion import SimpleFusion
-from ..utils import get_logger, config_manager
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from ..utils import get_logger
 from .kalman_filter import KalmanFilter
 
 
 @dataclass
 class AsyncCameraObservation:
     """异步摄像头观测数据"""
+
     camera_id: str
     local_track_id: int
     timestamp: float
     bbox: List[float]  # [x1, y1, x2, y2]
-    world_position: List[float]  # [x, y] 世界坐标
+    world_position: Optional[List[float]]  # [x, y] 世界坐标（无标定时可为None）
     feature: Optional[np.ndarray]  # Re-ID特征向量
     confidence: float
     class_name: str = "person"
+    quality: float = 1.0  # 观测质量 (0, 1]，由边缘截断/标定质量/置信度决定
+    world_covariance: Optional[np.ndarray] = None  # 2x2 地面投影协方差矩阵 (m^2)
 
 
 @dataclass
 class AsyncFusedTrack:
     """异步融合轨迹"""
+
     global_id: int
-    kf: KalmanFilter  # 使用卡尔曼滤波器进行状态估计
-    world_position: List[float]  # [x, y]
+    kf: KalmanFilter
+    world_position: Optional[List[float]]  # [x, y]
     velocity: List[float]  # [vx, vy]
-    cameras: List[str]  # 观测到的摄像头列表
+    cameras: List[str]  # 历史观测到该目标的摄像头列表
     confidence: float
     last_seen: float
-    age: int  # 轨迹存在的帧数
-    hit_streak: int  # 连续观测次数
+    age: int
+    hit_streak: int
+    ema_feature: Optional[np.ndarray] = None
+    feature_gallery: List[np.ndarray] = field(default_factory=list)
+    last_camera_id: str = ""
+    has_world_position: bool = False
+    last_predicted: float = 0.0
 
 
 @dataclass
 class AsyncFusionResult:
     """异步融合结果"""
+
     timestamp: float
     global_tracks: List[AsyncFusedTrack]
     removed_tracks: List[int]
     fusion_info: Dict[str, Any]
-    id_mapping: Dict[Tuple[str, int], int]  # 新增: (camera_id, local_track_id) -> global_id
+    id_mapping: Dict[Tuple[str, int], int]  # (camera_id, local_track_id) -> global_id
+
+
+from ..backends.base import sanitize_embedding
+
+
+def _normalize_feature(feat: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    return sanitize_embedding(feat)
+
+
+def _cosine_similarity(f1: Optional[np.ndarray], f2: Optional[np.ndarray]) -> Optional[float]:
+    n1 = _normalize_feature(f1)
+    n2 = _normalize_feature(f2)
+    if n1 is None or n2 is None or n1.shape != n2.shape:
+        return None
+    return float(np.clip(np.dot(n1, n2), -1.0, 1.0))
 
 
 class AsyncFusionCore:
-    """异步多摄像头融合核心"""
-    
-    def __init__(self, max_distance: float = 2.0, feature_threshold: float = 0.70):  # 平衡的阈值
+    """通用异步多摄像头融合核心（支持重叠视野世界坐标融合与无重叠Re-ID接力）"""
+
+    def __init__(
+        self,
+        max_distance: float = 1.5,
+        feature_threshold: float = 0.65,
+        spatial_weight: float = 0.65,
+        appearance_weight: float = 0.35,
+        min_hits: int = 3,
+        max_age_seconds: float = 4.0,
+        lost_ttl_seconds: float = 12.0,
+        max_speed: float = 3.0,
+        base_std_meas: float = 0.4,
+        chi2_gate: float = 9.21,  # 2自由度卡方99%门控阈值
+        merge_interval_ticks: int = 10,
+        world_bounds: Optional[Tuple[float, float, float, float]] = None,
+        adjacent_cameras: Optional[Dict[str, List[str]]] = None,
+    ):
         self.logger = get_logger("async_fusion_core")
-        self.max_distance = max_distance
-        self.feature_threshold = feature_threshold
-        
-        # 全局轨迹状态
+        self.max_distance = float(max_distance)
+        self.feature_threshold = float(feature_threshold)
+        self.spatial_weight = float(spatial_weight)
+        self.appearance_weight = float(appearance_weight)
+        self.min_hits = max(1, int(min_hits))
+        self.max_age_seconds = float(max_age_seconds)
+        self.lost_ttl_seconds = float(lost_ttl_seconds)
+        self.max_speed = float(max_speed)
+        self.base_std_meas = float(base_std_meas)
+        self.chi2_gate = float(chi2_gate)
+        self.merge_interval_ticks = max(1, int(merge_interval_ticks))
+        self._tick_count = 0
+        self.world_bounds = world_bounds
+        self.adjacent_cameras = adjacent_cameras or {}
+
         self.global_tracks: Dict[int, AsyncFusedTrack] = {}
+        self.lost_tracks: Dict[int, AsyncFusedTrack] = {}
+        self.local_to_global: Dict[Tuple[str, int], int] = {}
         self.next_global_id = 1000
-        
-        # 观测历史（用于特征匹配）
-        self.observation_history: Dict[int, List[AsyncCameraObservation]] = {}
-        self.max_history_length = 10
-        
-        # 融合参数
-        self.max_age = 80  # 最大失踪帧数（10秒@8fps）
-        self.min_hits = 1   # 最小观测次数，降低以便更快看到轨迹
-        
-        # 最近删除的轨迹（用于避免ID切换）
-        self._recently_removed_tracks = []
-        
-        self.logger.info("异步融合核心初始化完成")
-    
+        self.max_gallery_size = 5
+        self.ema_alpha = 0.3
+
+        self._last_process_time: Optional[float] = None
+        self.stats_counters = {
+            "cross_camera_merges": 0,
+            "lost_reacquisitions": 0,
+            "tentative_filtered": 0,
+            "cluster_merges": 0,
+        }
+
+        self.logger.info(
+            f"通用融合核心初始化完成 (max_dist={self.max_distance}m, "
+            f"reid_th={self.feature_threshold}, min_hits={self.min_hits})"
+        )
+
     async def process_observations(
-        self, 
-        observations: List[AsyncCameraObservation]
+        self,
+        observations: List[AsyncCameraObservation],
+        frame_time: Optional[float] = None,
     ) -> AsyncFusionResult:
-        """处理观测数据并进行融合"""
-        start_time = time.time()
-        
-        if not observations:
+        """处理同一时间窗口内的多路观测并更新全局轨迹"""
+        t_start = time.time()
+
+        # 确定本次融合的逻辑时钟（优先使用显式 frame_time，否则取批次最新观测时间戳；未传 frame_time 的空批次保持当前时钟并返回已有确认轨迹快照）
+        if frame_time is not None:
+            candidate_ts = float(frame_time)
+        elif observations:
+            candidate_ts = max(float(obs.timestamp) for obs in observations)
+        else:
+            confirmed_tracks = [
+                t for t in self.global_tracks.values() if t.hit_streak >= self.min_hits
+            ]
+            processing_ms = (time.time() - t_start) * 1000.0
             return AsyncFusionResult(
-                timestamp=start_time,
-                global_tracks=list(self.global_tracks.values()),
+                timestamp=self._last_process_time if self._last_process_time is not None else 0.0,
+                global_tracks=confirmed_tracks,
                 removed_tracks=[],
-                fusion_info={"processing_time_ms": 0},
-                id_mapping={},
+                fusion_info={
+                    "processing_time_ms": processing_ms,
+                    "total_observations": 0,
+                    "deduped_observations": 0,
+                    "active_tracks": len(self.global_tracks),
+                    "confirmed_tracks": len(confirmed_tracks),
+                    "lost_tracks": len(self.lost_tracks),
+                    "matched_pairs": 0,
+                    **self.stats_counters,
+                },
+                id_mapping=dict(self.local_to_global),
             )
-        
-        # 1. 数据关联 - 将观测分配给现有轨迹或创建新轨迹
-        id_mapping: Dict[Tuple[str, int], int] = {}
-        matched_pairs, unmatched_observations = await self._associate_observations(observations)
-        
-        # 2. 更新匹配的轨迹
-        for obs, global_id in matched_pairs:
-            await self._update_track(global_id, obs)
-            id_mapping[(obs.camera_id, obs.local_track_id)] = global_id
-        
-        # 3. 创建新轨迹
-        for obs in unmatched_observations:
-            new_global_id = await self._create_new_track(obs)
-            if new_global_id:
-                id_mapping[(obs.camera_id, obs.local_track_id)] = new_global_id
-        
-        # 4. 预测和清理过期轨迹
-        removed_tracks = await self._predict_and_cleanup()
-        
-        # 5. 返回融合结果
-        processing_time = (time.time() - start_time) * 1000
-        
+        if self._last_process_time is not None and candidate_ts < self._last_process_time:
+            now_ts = self._last_process_time
+        else:
+            now_ts = candidate_ts
+        self._last_process_time = now_ts
+
+        # 1. 先清理已超时轨迹（Active -> Lost -> Removed），防止长间隔后旧Active ID被直接复活
+        removed_tracks = self._cleanup_expired_tracks(now_ts)
+
+        # 2. 同一窗口内对同一 (camera_id, local_track_id) 只保留最新观测，并过滤已过期的积压观测
+        deduped = [
+            obs for obs in self._deduplicate_observations(observations)
+            if (now_ts - obs.timestamp) <= self.max_age_seconds
+        ]
+
+        # 3. 将所有活跃轨迹预测到当前时刻 now_ts
+        self._predict_tracks_to(now_ts)
+
+        matched_pairs: List[Tuple[AsyncCameraObservation, int]] = []
+        used_track_cameras: Dict[int, Set[str]] = {}
+
+        if deduped:
+            # 阶段1：局部轨迹连续性关联（同摄像头同 local_track_id）
+            stage1_matched, remaining_obs = self._match_local_continuity(
+                deduped, now_ts, used_track_cameras
+            )
+            matched_pairs.extend(stage1_matched)
+
+            # 阶段2：跨摄像头 / 新局部ID 与活跃全局轨迹做匈牙利最优匹配
+            stage2_matched, unmatched_obs = self._match_with_active_tracks(
+                remaining_obs, now_ts, used_track_cameras
+            )
+            matched_pairs.extend(stage2_matched)
+
+            # 更新已匹配轨迹（同一 tick 内同 gid 禁止混入不同维度的有效 Re-ID 特征）
+            pending_dims: Dict[int, int] = {}
+            recheck_unmatched: List[AsyncCameraObservation] = []
+            committed_matches = 0
+            for obs, gid in matched_pairs:
+                track = self.global_tracks[gid]
+                norm_obs = _normalize_feature(obs.feature)
+                expected_dim = (
+                    track.ema_feature.shape[0]
+                    if track.ema_feature is not None
+                    else pending_dims.get(gid)
+                )
+                if norm_obs is not None and expected_dim is not None and norm_obs.shape[0] != expected_dim:
+                    recheck_unmatched.append(obs)
+                    continue
+                if norm_obs is not None:
+                    pending_dims[gid] = norm_obs.shape[0]
+                committed_matches += 1
+                if obs.camera_id not in track.cameras:
+                    self.stats_counters["cross_camera_merges"] += 1
+                self._update_track(gid, obs)
+                key = (obs.camera_id, obs.local_track_id)
+                self.local_to_global[key] = gid
+            if recheck_unmatched:
+                unmatched_obs = unmatched_obs + recheck_unmatched
+
+            # 阶段3：对未匹配观测，先尝试在 Lost 池重识别，否则创建新轨迹
+            reacquired, still_unmatched = self._match_with_lost_tracks(
+                unmatched_obs, now_ts, used_track_cameras
+            )
+            for obs, gid in reacquired:
+                track = self.lost_tracks.pop(gid)
+                self.global_tracks[gid] = track
+                if obs.camera_id not in track.cameras:
+                    self.stats_counters["cross_camera_merges"] += 1
+                self._update_track(gid, obs)
+                used_track_cameras.setdefault(gid, set()).add(obs.camera_id)
+                key = (obs.camera_id, obs.local_track_id)
+                self.local_to_global[key] = gid
+                self.stats_counters["lost_reacquisitions"] += 1
+
+            for obs in still_unmatched:
+                # 若同批次前面刚创建了其他摄像头的新轨迹且与当前观测高度一致，直接合并而非分裂
+                merged_gid = self._find_same_batch_match(obs, now_ts, used_track_cameras)
+                if merged_gid is not None:
+                    is_new_cam = obs.camera_id not in self.global_tracks[merged_gid].cameras
+                    self._update_track(merged_gid, obs)
+                    if is_new_cam:
+                        self.stats_counters["cross_camera_merges"] += 1
+                    gid = merged_gid
+                else:
+                    gid = self._create_new_track(obs)
+                used_track_cameras.setdefault(gid, set()).add(obs.camera_id)
+                key = (obs.camera_id, obs.local_track_id)
+                self.local_to_global[key] = gid
+
+        # 4. 周期性全局轨迹聚类合并（消除阶段1锁定导致的长期重复双影）
+        self._tick_count += 1
+        if self._tick_count % self.merge_interval_ticks == 0 and len(self.global_tracks) > 1:
+            self._merge_duplicate_tracks(now_ts)
+
+        confirmed_tracks = [
+            t for t in self.global_tracks.values() if t.hit_streak >= self.min_hits
+        ]
+        processing_ms = (time.time() - t_start) * 1000.0
+
         return AsyncFusionResult(
-            timestamp=start_time,
-            global_tracks=[track for track in self.global_tracks.values() 
-                          if track.hit_streak >= self.min_hits],
+            timestamp=now_ts,
+            global_tracks=confirmed_tracks,
             removed_tracks=removed_tracks,
             fusion_info={
-                "processing_time_ms": processing_time,
+                "processing_time_ms": processing_ms,
                 "total_observations": len(observations),
+                "deduped_observations": len(deduped),
                 "active_tracks": len(self.global_tracks),
-                "matched_pairs": len(matched_pairs),
-                "new_tracks": len(unmatched_observations)
+                "confirmed_tracks": len(confirmed_tracks),
+                "lost_tracks": len(self.lost_tracks),
+                "matched_pairs": committed_matches if deduped else 0,
+                **self.stats_counters,
             },
-            id_mapping=id_mapping,
+            id_mapping=dict(self.local_to_global),
         )
-    
-    async def _associate_observations(
-        self, 
-        observations: List[AsyncCameraObservation]
+
+    def _deduplicate_observations(
+        self, observations: List[AsyncCameraObservation]
+    ) -> List[AsyncCameraObservation]:
+        latest_by_local: Dict[Tuple[str, int], AsyncCameraObservation] = {}
+        for obs in observations:
+            key = (obs.camera_id, obs.local_track_id)
+            prev = latest_by_local.get(key)
+            if prev is None or obs.timestamp >= prev.timestamp:
+                latest_by_local[key] = obs
+        return list(latest_by_local.values())
+
+    def _predict_tracks_to(self, now_ts: float) -> None:
+        for track in self.global_tracks.values():
+            dt = now_ts - track.last_predicted
+            if dt > 0.0:
+                track.last_predicted = now_ts
+                if track.has_world_position:
+                    track.kf.predict(min(dt, 1.0))
+                    state = track.kf.x
+                    vx, vy = float(state[2, 0]), float(state[3, 0])
+                    speed = float(np.hypot(vx, vy))
+                    if speed > self.max_speed:
+                        scale = self.max_speed / speed
+                        vx *= scale
+                        vy *= scale
+                        track.kf.x[2, 0] = vx
+                        track.kf.x[3, 0] = vy
+                    track.world_position = [float(state[0, 0]), float(state[1, 0])]
+                    track.velocity = [vx, vy]
+
+    def _match_local_continuity(
+        self,
+        observations: List[AsyncCameraObservation],
+        now_ts: float,
+        used_track_cameras: Dict[int, Set[str]],
     ) -> Tuple[List[Tuple[AsyncCameraObservation, int]], List[AsyncCameraObservation]]:
-        """数据关联算法 - 使用匈牙利算法避免冲突"""
+        matched: List[Tuple[AsyncCameraObservation, int]] = []
+        remaining: List[AsyncCameraObservation] = []
+
+        for obs in observations:
+            key = (obs.camera_id, obs.local_track_id)
+            gid = self.local_to_global.get(key)
+            if gid is None or gid not in self.global_tracks:
+                remaining.append(obs)
+                continue
+
+            track = self.global_tracks[gid]
+            if obs.camera_id in used_track_cameras.get(gid, set()):
+                remaining.append(obs)
+                continue
+            if self._has_feature_dim_mismatch(obs.feature, track):
+                remaining.append(obs)
+                continue
+
+            # 空间合理性校验，防止 ByteTrack ID 突变
+            if obs.world_position is not None and track.has_world_position and track.world_position is not None:
+                dt = max(0.0, now_ts - track.last_seen)
+                dist = float(np.linalg.norm(np.array(obs.world_position) - np.array(track.world_position)))
+                sanity_gate = max(2.5, self.max_distance * 1.8) + dt * self.max_speed * 0.5
+                if dist > sanity_gate:
+                    remaining.append(obs)
+                    continue
+
+            matched.append((obs, gid))
+            used_track_cameras.setdefault(gid, set()).add(obs.camera_id)
+
+        return matched, remaining
+
+    def _match_with_active_tracks(
+        self,
+        observations: List[AsyncCameraObservation],
+        now_ts: float,
+        used_track_cameras: Dict[int, Set[str]],
+    ) -> Tuple[List[Tuple[AsyncCameraObservation, int]], List[AsyncCameraObservation]]:
         if not observations or not self.global_tracks:
             return [], observations
-        
-        # 构建代价矩阵
-        cost_matrix = []
+
         track_ids = list(self.global_tracks.keys())
-        
-        for obs in observations:
-            row = []
-            for track_id in track_ids:
-                track = self.global_tracks[track_id]
-                score = await self._calculate_association_score(obs, track)
-                # 转换为代价（越低越好）
-                cost = 1.0 - score
-                row.append(cost)
-            cost_matrix.append(row)
-        
-        # 使用匈牙利算法进行最优分配
-        from scipy.optimize import linear_sum_assignment
-        import numpy as np
-        
-        if len(cost_matrix) > 0 and len(cost_matrix[0]) > 0:
-            cost_matrix = np.array(cost_matrix)
-            obs_indices, track_indices = linear_sum_assignment(cost_matrix)
-            
-            matched_pairs = []
-            unmatched_observations = []
-            
-            matched_obs_set = set()
-            
-            for obs_idx, track_idx in zip(obs_indices, track_indices):
-                cost = cost_matrix[obs_idx, track_idx]
-                score = 1.0 - cost
-                
-                # 调整关联阈值，降低ID切换概率
-                if score > 0.3:  # 降低阈值，减少ID切换
-                    obs = observations[obs_idx]
-                    track_id = track_ids[track_idx]
-                    matched_pairs.append((obs, track_id))
-                    matched_obs_set.add(obs_idx)
-            
-            # 收集未匹配的观测
-            for i, obs in enumerate(observations):
-                if i not in matched_obs_set:
-                    unmatched_observations.append(obs)
-        else:
-            matched_pairs = []
-            unmatched_observations = observations
-        
-        return matched_pairs, unmatched_observations
-    
-    async def _calculate_association_score(
-        self, 
-        obs: AsyncCameraObservation, 
-        track: AsyncFusedTrack
+        n_obs = len(observations)
+        n_trk = len(track_ids)
+        cost_matrix = np.full((n_obs, n_trk), 1.0, dtype=np.float64)
+
+        for i, obs in enumerate(observations):
+            for j, gid in enumerate(track_ids):
+                if obs.camera_id in used_track_cameras.get(gid, set()):
+                    continue
+                track = self.global_tracks[gid]
+                score = self._association_score(obs, track, now_ts)
+                if score > 0.0:
+                    cost_matrix[i, j] = 1.0 - score
+
+        row_ind, col_ind = linear_sum_assignment(cost_matrix)
+        matched: List[Tuple[AsyncCameraObservation, int]] = []
+        matched_obs_idx: Set[int] = set()
+        min_score = 0.30
+
+        for r, c in zip(row_ind, col_ind):
+            score = 1.0 - cost_matrix[r, c]
+            if score >= min_score:
+                obs = observations[r]
+                gid = track_ids[c]
+                if obs.camera_id not in used_track_cameras.get(gid, set()):
+                    matched.append((obs, gid))
+                    matched_obs_idx.add(r)
+                    used_track_cameras.setdefault(gid, set()).add(obs.camera_id)
+
+        unmatched = [obs for idx, obs in enumerate(observations) if idx not in matched_obs_idx]
+        return matched, unmatched
+
+    def _match_with_lost_tracks(
+        self,
+        observations: List[AsyncCameraObservation],
+        now_ts: float,
+        used_track_cameras: Optional[Dict[int, Set[str]]] = None,
+    ) -> Tuple[List[Tuple[AsyncCameraObservation, int]], List[AsyncCameraObservation]]:
+        if not observations or not self.lost_tracks:
+            return [], observations
+
+        lost_ids = list(self.lost_tracks.keys())
+        cost_matrix = np.full((len(observations), len(lost_ids)), 1.0, dtype=np.float64)
+        used_map = used_track_cameras if used_track_cameras is not None else {}
+
+        for i, obs in enumerate(observations):
+            for j, gid in enumerate(lost_ids):
+                if obs.camera_id in used_map.get(gid, set()):
+                    continue
+                track = self.lost_tracks[gid]
+                dt = max(0.0, now_ts - track.last_seen)
+                if dt > self.lost_ttl_seconds:
+                    continue
+
+                if self._has_feature_dim_mismatch(obs.feature, track):
+                    continue
+                feat_sim = self._track_feature_similarity(obs.feature, track)
+
+                if obs.world_position is not None and track.has_world_position and track.world_position is not None:
+                    dist = float(np.linalg.norm(np.array(obs.world_position) - np.array(track.world_position)))
+                    reachable = self.max_distance + self.max_speed * dt
+                    if dist > reachable:
+                        continue
+                    spatial_score = 1.0 - (dist / max(reachable, 1e-6))
+
+                    if feat_sim is not None:
+                        # 有 Re-ID 特征时必须外观基本一致，禁止盲目位置复用
+                        if feat_sim < max(0.50, self.feature_threshold - 0.10):
+                            continue
+                        score = 0.45 * spatial_score + 0.55 * feat_sim
+                    else:
+                        score = 0.8 * spatial_score if dt <= 3.0 else 0.0
+                else:
+                    # 无世界坐标时仅依赖 Re-ID + 拓扑可达性
+                    if not self._is_camera_transition_allowed(track.last_camera_id, obs.camera_id):
+                        continue
+                    if feat_sim is None or feat_sim < self.feature_threshold:
+                        continue
+                    score = feat_sim
+
+                if score > 0.0:
+                    cost_matrix[i, j] = 1.0 - score
+
+        row_ind, col_ind = linear_sum_assignment(cost_matrix)
+        matched: List[Tuple[AsyncCameraObservation, int]] = []
+        matched_obs_idx: Set[int] = set()
+
+        for r, c in zip(row_ind, col_ind):
+            score = 1.0 - cost_matrix[r, c]
+            if score >= 0.45:
+                obs = observations[r]
+                gid = lost_ids[c]
+                if obs.camera_id in used_map.get(gid, set()):
+                    continue
+                used_map.setdefault(gid, set()).add(obs.camera_id)
+                matched.append((obs, gid))
+                matched_obs_idx.add(r)
+
+        unmatched = [obs for idx, obs in enumerate(observations) if idx not in matched_obs_idx]
+        return matched, unmatched
+
+    def _obs_covariance(self, obs: AsyncCameraObservation) -> np.ndarray:
+        if obs.world_covariance is not None:
+            return np.asarray(obs.world_covariance, dtype=np.float64)
+        std_meas = self.base_std_meas / max(float(obs.quality), 0.15)
+        return np.eye(2, dtype=np.float64) * (std_meas ** 2)
+
+    def _association_score(
+        self, obs: AsyncCameraObservation, track: AsyncFusedTrack, now_ts: float
     ) -> float:
-        """计算观测与轨迹的关联分数（V3，增强单摄稳定性）"""
-        
-        # 1. 空间距离分数
-        obs_pos = np.array(obs.world_position)
-        track_pos = np.array(track.world_position)
-        distance = np.linalg.norm(obs_pos - track_pos)
-        
-        if distance > self.max_distance:
+        """计算跨路/新局部ID观测与活跃轨迹的关联分数（马氏距离门控 + Re-ID）"""
+        dt = max(0.0, now_ts - track.last_seen)
+        if self._has_feature_dim_mismatch(obs.feature, track):
             return 0.0
-        
-        spatial_score = 1.0 - (distance / self.max_distance)
-        
-        # 2. 特征相似度分数 - 更稳定的方法
-        feature_score = 0.0
-        if obs.feature is not None and track.global_id in self.observation_history:
-            # 获取最近的历史特征（不用平均，减少噪声）
-            history_features = [h.feature for h in self.observation_history[track.global_id][-3:] if h.feature is not None]
-            if history_features:
-                # 与最近几个特征比较，取最大相似度（更稳定）
-                max_similarity = 0.0
-                for hist_feat in history_features:
-                    if hist_feat is not None:
-                        # 确保特征已归一化
-                        norm_obs = obs.feature / (np.linalg.norm(obs.feature) + 1e-8)
-                        norm_hist = hist_feat / (np.linalg.norm(hist_feat) + 1e-8)
-                        similarity = np.dot(norm_obs, norm_hist)
-                        max_similarity = max(max_similarity, similarity)
-                
-                # 降低特征阈值，给单摄稳定性更多权重
-                if max_similarity > 0.65:  # 降低阈值
-                    feature_score = (max_similarity - 0.65) / (1.0 - 0.65)
+        feat_sim = self._track_feature_similarity(obs.feature, track)
 
-        # 3. 检查local_track_id是否一致
-        is_local_id_consistent = False
-        if obs.camera_id in track.cameras:
-            # 查找此摄像头在轨迹历史中的最新观测
-            latest_obs_in_cam = next((h for h in reversed(self.observation_history.get(track.global_id, [])) if h.camera_id == obs.camera_id), None)
-            if latest_obs_in_cam and latest_obs_in_cam.local_track_id == obs.local_track_id:
-                is_local_id_consistent = True
+        # 模式A：存在世界坐标（重叠视野 / 标定地面投影）
+        if obs.world_position is not None and track.has_world_position and track.world_position is not None:
+            pos = np.array(obs.world_position, dtype=np.float64)
+            dist = float(np.linalg.norm(pos - np.array(track.world_position)))
+            effective_gate = max(self.max_distance * 1.5, self.max_distance + min(1.5, dt * self.max_speed * 0.5))
 
-        # 4. 根据场景计算最终分数 - 优先保证单摄稳定性
-        if is_local_id_consistent:
-            # 场景A: 单摄稳定跟踪。local_id没变，基本就是同一个人。
-            # 极大权重给空间距离，几乎忽略特征变化
-            base_score = 0.98 * spatial_score + 0.02
-            # 如果特征也匹配，给小幅加分
-            if feature_score > 0.1:
-                base_score = min(1.0, base_score + 0.01)
-            return base_score
-        else:
-            # 场景B: 跨摄像头关联 或 单摄ID切换（重捕获）。
-            # 需要特征匹配，但不要过于严格
-            if feature_score > 0.1:  # 降低特征要求
-                # 权重：空间50%，特征50%
-                return feature_score * 0.5 + spatial_score * 0.5
+            if obs.world_covariance is not None:
+                # 各向异性马氏距离门控（沿射线方向天然允许更大透视不确定性）
+                R_cov = self._obs_covariance(obs)
+                d2 = track.kf.mahalanobis_sq(pos.reshape(2, 1), R_cov)
+                if d2 > self.chi2_gate or dist > max(effective_gate * 1.5, 3.0):
+                    return 0.0
+                spatial_score = float(np.exp(-0.5 * d2 / max(self.chi2_gate * 0.35, 1.0)))
             else:
-                # 如果特征完全不匹配，给很低分但不是0
-                return spatial_score * 0.05
-    
-    async def _update_track(self, global_id: int, obs: AsyncCameraObservation):
-        """更新现有轨迹 - 使用卡尔曼滤波器"""
+                if dist > effective_gate:
+                    return 0.0
+                spatial_score = 1.0 - (dist / max(effective_gate, 1e-6))
+
+            if feat_sim is not None:
+                score = self.spatial_weight * spatial_score + self.appearance_weight * max(0.0, feat_sim)
+                if feat_sim < 0.35:
+                    score *= 0.45
+                return float(np.clip(score, 0.0, 1.0))
+
+            return float(np.clip(spatial_score * 0.85, 0.0, 1.0))
+
+        # 模式B：无世界坐标（跨区域非重叠视角，纯拓扑 + Re-ID 关联）
+        if not self._is_camera_transition_allowed(track.last_camera_id, obs.camera_id):
+            return 0.0
+        if feat_sim is None or feat_sim < self.feature_threshold:
+            return 0.0
+        return float(feat_sim)
+
+    def _is_camera_transition_allowed(self, src_cam: str, dst_cam: str) -> bool:
+        if not src_cam or src_cam == dst_cam or not self.adjacent_cameras:
+            return True
+        neighbors = self.adjacent_cameras.get(src_cam)
+        if neighbors is None:
+            return True
+        return dst_cam in neighbors
+
+    @staticmethod
+    def _has_feature_dim_mismatch(
+        obs_feat: Optional[np.ndarray], track: AsyncFusedTrack
+    ) -> bool:
+        norm_obs = _normalize_feature(obs_feat)
+        if norm_obs is None:
+            return False
+        if track.ema_feature is not None and track.ema_feature.shape != norm_obs.shape:
+            return True
+        return any(hist_feat.shape != norm_obs.shape for hist_feat in track.feature_gallery)
+
+    def _track_feature_similarity(
+        self, obs_feat: Optional[np.ndarray], track: AsyncFusedTrack
+    ) -> Optional[float]:
+        norm_obs = _normalize_feature(obs_feat)
+        if norm_obs is None:
+            return None
+
+        sims: List[float] = []
+        ema_norm = _normalize_feature(track.ema_feature)
+        if ema_norm is not None and ema_norm.shape == norm_obs.shape:
+            sims.append(float(np.dot(norm_obs, ema_norm)))
+        for hist_feat in track.feature_gallery:
+            hist_norm = _normalize_feature(hist_feat)
+            if hist_norm is not None and hist_norm.shape == norm_obs.shape:
+                sims.append(float(np.dot(norm_obs, hist_norm)))
+
+        if not sims:
+            return None
+        return float(np.clip(max(sims), -1.0, 1.0))
+
+    def _update_track(self, global_id: int, obs: AsyncCameraObservation) -> None:
         track = self.global_tracks[global_id]
-        
-        # 计算时间差
-        dt = obs.timestamp - track.last_seen
-        if dt <= 0:
-            dt = 0.1  # 避免dt为0或负数
-        
-        # 1. 预测
-        track.kf.predict(dt)
-        
-        # 2. 更新
-        measurement = np.array([obs.world_position]).T
-        track.kf.update(measurement)
-        
-        # 3. 从滤波器状态更新轨迹信息
-        updated_state = track.kf.x
-        track.world_position = updated_state[0:2].flatten().tolist()
-        track.velocity = updated_state[2:4].flatten().tolist()
-        
-        # 更新其他属性
-        track.confidence = max(track.confidence, obs.confidence)
-        track.last_seen = obs.timestamp
+        dt = max(0.0, obs.timestamp - track.last_predicted)
+
+        if obs.world_position is not None:
+            pos = self._clamp_world_position(obs.world_position)
+            if track.has_world_position:
+                if dt > 1e-4:
+                    track.kf.predict(min(dt, 1.0))
+                    track.last_predicted = obs.timestamp
+                measurement = np.array([pos], dtype=np.float64).T
+                if obs.world_covariance is not None:
+                    track.kf.update(measurement, R_cov=obs.world_covariance)
+                else:
+                    std_meas = self.base_std_meas / max(float(obs.quality), 0.15)
+                    track.kf.update(measurement, std_meas=std_meas)
+            else:
+                track.kf.x[0:2] = np.array([pos], dtype=np.float64).T
+                track.has_world_position = True
+                track.last_predicted = max(track.last_predicted, obs.timestamp)
+
+            state = track.kf.x
+            track.world_position = [float(state[0, 0]), float(state[1, 0])]
+            track.velocity = [float(state[2, 0]), float(state[3, 0])]
+
+        track.confidence = max(track.confidence * 0.7 + obs.confidence * 0.3, obs.confidence)
+        track.last_seen = max(track.last_seen, obs.timestamp)
+        track.last_camera_id = obs.camera_id
         track.hit_streak += 1
         track.age += 1
-        
-        # 更新摄像头列表
         if obs.camera_id not in track.cameras:
             track.cameras.append(obs.camera_id)
-        
-        # 保存观测历史
-        if global_id not in self.observation_history:
-            self.observation_history[global_id] = []
-        
-        self.observation_history[global_id].append(obs)
-        
-        # 限制历史长度
-        if len(self.observation_history[global_id]) > self.max_history_length:
-            self.observation_history[global_id].pop(0)
-    
-    async def _create_new_track(self, obs: AsyncCameraObservation) -> Optional[int]:
-        """创建新轨迹, 返回新的global_id"""
-        # 增强的轨迹重用逻辑：优先基于位置重用最近删除的轨迹
-        reuse_id = None
-        current_time = obs.timestamp
-        obs_pos = np.array(obs.world_position)
 
-        if hasattr(self, '_recently_removed_tracks'):
-            for track_info in self._recently_removed_tracks[:]:
-                # 检查时间（3秒内）和空间（1.5米内）- 放宽条件
-                if (current_time - track_info['remove_time'] < 3.0):
-                    last_pos = np.array(track_info['last_position'])
-                    distance = np.linalg.norm(obs_pos - last_pos)
-                    
-                    if distance < 1.5: # 1.5米内
-                        reuse_id = track_info['global_id']
-                        self._recently_removed_tracks.remove(track_info)
-                        self.logger.info(
-                            f"位置重用轨迹ID {reuse_id} for {obs.camera_id} "
-                            f"(local_id {obs.local_track_id}), 距离: {distance:.2f}m"
-                        )
-                        break
-        
-        if reuse_id:
-            global_id = reuse_id
-        else:
-            global_id = self.next_global_id
-            self.next_global_id += 1
-        
-        # 确保初始位置在合理范围内
-        init_pos = [
-            np.clip(obs.world_position[0], 0, 30.6),
-            np.clip(obs.world_position[1], 0, 16.2)
-        ]
-        
-        # 创建并初始化卡尔曼滤波器
-        kf = KalmanFilter(dt=0.1, std_acc=0.5, std_meas=0.5)
-        kf.x[0:2] = np.array([init_pos]).T
-        
-        new_track = AsyncFusedTrack(
+        # 仅用高置信度（且有世界坐标时低截断）的有限特征更新外观特征库，并保持维度一致
+        if obs.confidence >= 0.45 and (obs.world_position is None or obs.quality >= 0.4):
+            norm_feat = _normalize_feature(obs.feature)
+            if norm_feat is not None:
+                if track.ema_feature is None:
+                    track.ema_feature = norm_feat
+                    track.feature_gallery.append(norm_feat)
+                elif track.ema_feature.shape == norm_feat.shape:
+                    blended = (1.0 - self.ema_alpha) * track.ema_feature + self.ema_alpha * norm_feat
+                    sanitized = _normalize_feature(blended)
+                    if sanitized is not None:
+                        track.ema_feature = sanitized
+                    track.feature_gallery.append(norm_feat)
+                    if len(track.feature_gallery) > self.max_gallery_size:
+                        track.feature_gallery.pop(0)
+
+    def _merge_duplicate_tracks(self, now_ts: float) -> Dict[int, int]:
+        """周期性合并相机集合不相交且时空+外观高度一致的重复轨迹"""
+        merged: Dict[int, int] = {}
+        gids = sorted(self.global_tracks.keys())
+        removed_gids: Set[int] = set()
+
+        for idx, gid_a in enumerate(gids):
+            if gid_a in removed_gids:
+                continue
+            ta = self.global_tracks[gid_a]
+            if not ta.has_world_position or ta.world_position is None:
+                continue
+
+            for gid_b in gids[idx + 1:]:
+                if gid_b in removed_gids:
+                    continue
+                tb = self.global_tracks[gid_b]
+                if not tb.has_world_position or tb.world_position is None:
+                    continue
+                # 仅合并近期均活跃且来自不同摄像头集合的轨迹，避免同画面两人误合并
+                if (now_ts - ta.last_seen) > 1.0 or (now_ts - tb.last_seen) > 1.0:
+                    continue
+                if set(ta.cameras) & set(tb.cameras):
+                    continue
+
+                dist = float(np.linalg.norm(np.array(ta.world_position) - np.array(tb.world_position)))
+                if dist > min(self.max_distance, 1.0):
+                    continue
+
+                # 速度方向一致性校验（两者均在运动时）
+                va, vb = np.array(ta.velocity), np.array(tb.velocity)
+                sa, sb = float(np.linalg.norm(va)), float(np.linalg.norm(vb))
+                if sa > 0.4 and sb > 0.4:
+                    cos_v = float(np.dot(va, vb) / (sa * sb))
+                    if cos_v < 0.2:
+                        continue
+
+                if ta.ema_feature is not None and tb.ema_feature is not None:
+                    if ta.ema_feature.shape != tb.ema_feature.shape:
+                        continue
+                    feat_sim = _cosine_similarity(ta.ema_feature, tb.ema_feature)
+                    if feat_sim is None or feat_sim < 0.50:
+                        continue
+
+                # 保留较老/观测更充分的轨迹 gid_a，合并 gid_b（保留有效外观特征）
+                if ta.ema_feature is None and tb.ema_feature is not None:
+                    ta.ema_feature = tb.ema_feature.copy()
+                    ta.feature_gallery = list(tb.feature_gallery)
+                for cam in tb.cameras:
+                    if cam not in ta.cameras:
+                        ta.cameras.append(cam)
+                ta.hit_streak = max(ta.hit_streak, tb.hit_streak)
+                for k, v in list(self.local_to_global.items()):
+                    if v == gid_b:
+                        self.local_to_global[k] = gid_a
+                del self.global_tracks[gid_b]
+                removed_gids.add(gid_b)
+                merged[gid_b] = gid_a
+                self.stats_counters["cluster_merges"] += 1
+                self.stats_counters["cross_camera_merges"] += 1
+
+        return merged
+
+    def _find_same_batch_match(
+        self,
+        obs: AsyncCameraObservation,
+        now_ts: float,
+        used_track_cameras: Dict[int, Set[str]],
+    ) -> Optional[int]:
+        """冷启动/同批次多路同时出现新目标时，查找是否可与本批次刚创建的轨迹合并"""
+        best_gid = None
+        best_score = 0.45
+        for gid, track in self.global_tracks.items():
+            if obs.camera_id in used_track_cameras.get(gid, set()):
+                continue
+            score = self._association_score(obs, track, now_ts)
+            if score > best_score:
+                best_score = score
+                best_gid = gid
+        return best_gid
+
+    def _create_new_track(self, obs: AsyncCameraObservation) -> int:
+        global_id = self.next_global_id
+        self.next_global_id += 1
+
+        kf = KalmanFilter(dt=0.1, std_acc=0.5, std_meas=self.base_std_meas)
+        has_world = obs.world_position is not None
+        init_pos = None
+        if has_world and obs.world_position is not None:
+            init_pos = self._clamp_world_position(obs.world_position)
+            kf.x[0:2] = np.array([init_pos], dtype=np.float64).T
+
+        norm_feat = _normalize_feature(obs.feature) if obs.confidence >= 0.45 else None
+        gallery = [norm_feat] if norm_feat is not None else []
+
+        self.global_tracks[global_id] = AsyncFusedTrack(
             global_id=global_id,
             kf=kf,
             world_position=init_pos,
@@ -334,256 +698,184 @@ class AsyncFusionCore:
             confidence=obs.confidence,
             last_seen=obs.timestamp,
             age=1,
-            hit_streak=1
+            hit_streak=1,
+            ema_feature=norm_feat,
+            feature_gallery=gallery,
+            last_camera_id=obs.camera_id,
+            has_world_position=has_world,
+            last_predicted=obs.timestamp,
         )
-        
-        self.global_tracks[global_id] = new_track
-        
-        # 初始化观测历史
-        self.observation_history[global_id] = [obs]
-        
-        self.logger.info(f"创建新轨迹 {global_id} 于位置 {obs.world_position} (摄像头: {obs.camera_id}, local_id: {obs.local_track_id})")
         return global_id
-    
-    async def _predict_and_cleanup(self) -> List[int]:
-        """预测轨迹并清理过期轨迹"""
-        current_time = time.time()
-        removed_tracks = []
-        
-        tracks_to_remove = []
-        for global_id, track in self.global_tracks.items():
-            # 使用卡尔曼滤波器进行预测
-            dt = current_time - track.last_seen
-            if dt > 0:
-                track.kf.predict(dt)
-                updated_state = track.kf.x
-                track.world_position = updated_state[0:2].flatten().tolist()
-                track.velocity = updated_state[2:4].flatten().tolist()
 
-            # 检查是否需要删除（基于时间而不是帧数）
-            max_age_seconds = self.max_age / 8.0  # 假设8fps
-            if (current_time - track.last_seen > max_age_seconds):
-                tracks_to_remove.append(global_id)
-                removed_tracks.append(global_id)
-                self.logger.info(f"删除过期轨迹 {global_id}, 最后观测时间差: {current_time - track.last_seen:.1f}s")
-        
-        # 删除过期轨迹
-        for global_id in tracks_to_remove:
-            track = self.global_tracks[global_id]
-            # 记录删除的轨迹信息
-            if self.observation_history.get(global_id):
-                last_obs = self.observation_history[global_id][-1]
-                self._recently_removed_tracks.append({
-                    'global_id': global_id,
-                    'camera_id': last_obs.camera_id,
-                    'local_track_id': last_obs.local_track_id,
-                    'remove_time': current_time,
-                    'last_position': track.world_position
-                })
-            
-            del self.global_tracks[global_id]
-            if global_id in self.observation_history:
-                del self.observation_history[global_id]
-        
-        # 清理太旧的记录（超过5秒）
-        self._recently_removed_tracks = [
-            info for info in self._recently_removed_tracks
-            if current_time - info['remove_time'] < 5.0
+    def _clamp_world_position(self, pos: List[float]) -> List[float]:
+        if self.world_bounds is None:
+            return [float(pos[0]), float(pos[1])]
+        min_x, min_y, max_x, max_y = self.world_bounds
+        return [
+            float(np.clip(pos[0], min_x, max_x)),
+            float(np.clip(pos[1], min_y, max_y)),
         ]
-        
-        return removed_tracks
+
+    def _cleanup_expired_tracks(self, now_ts: float) -> List[int]:
+        removed: List[int] = []
+
+        # Active -> Lost
+        to_lost = [
+            gid for gid, t in self.global_tracks.items()
+            if (now_ts - t.last_seen) > self.max_age_seconds
+        ]
+        for gid in to_lost:
+            track = self.global_tracks.pop(gid)
+            # 清理 local_to_global 映射
+            stale_keys = [k for k, v in self.local_to_global.items() if v == gid]
+            for k in stale_keys:
+                del self.local_to_global[k]
+
+            if track.hit_streak >= self.min_hits:
+                self.lost_tracks[gid] = track
+            else:
+                self.stats_counters["tentative_filtered"] += 1
+                removed.append(gid)
+
+        # Lost -> Removed
+        to_remove = [
+            gid for gid, t in self.lost_tracks.items()
+            if (now_ts - t.last_seen) > self.lost_ttl_seconds
+        ]
+        for gid in to_remove:
+            del self.lost_tracks[gid]
+            removed.append(gid)
+
+        return removed
 
 
 class AsyncFusionService:
-    """异步多摄像头融合服务"""
-    
-    def __init__(self, fusion_interval: float = 0.1):
+    """异步多摄像头融合服务（固定时间窗聚合 + 定时驱动）"""
+
+    def __init__(
+        self,
+        fusion_interval: float = 0.1,
+        fusion_core: Optional[AsyncFusionCore] = None,
+        on_result=None,
+        clock_domain: str = "unix",
+    ):
+        if clock_domain not in ("monotonic", "unix"):
+            raise ValueError(f"不支持的 clock_domain: {clock_domain!r}")
         self.logger = get_logger("async_fusion_service")
-        self.fusion_core = AsyncFusionCore()
-        self.fusion_interval = fusion_interval  # 100ms融合间隔
-        
-        # 观测数据缓冲
+        self.fusion_core = fusion_core or AsyncFusionCore()
+        self.fusion_interval = float(fusion_interval)
+        self.on_result = on_result
+        self.clock_domain = clock_domain
+
         self.observation_buffer: List[AsyncCameraObservation] = []
         self.buffer_lock = asyncio.Lock()
-        
-        # 运行状态
+
         self.running = False
         self.fusion_task: Optional[asyncio.Task] = None
-        
-        # 性能统计
+
         self.stats = {
-            'total_observations': 0,
-            'total_fusions': 0,
-            'avg_fusion_time_ms': 0.0,
-            'active_tracks': 0,
-            'fusion_fps': 0.0
+            "total_observations": 0,
+            "total_fusions": 0,
+            "avg_fusion_time_ms": 0.0,
+            "active_tracks": 0,
+            "fusion_fps": 0.0,
         }
-        
-        self.fusion_times = []
+        self.fusion_times: List[float] = []
         self.last_stats_time = time.time()
-    
-    async def add_observation(self, observation: AsyncCameraObservation):
-        """添加观测数据"""
+
+    async def add_observation(self, observation: AsyncCameraObservation) -> None:
         async with self.buffer_lock:
             self.observation_buffer.append(observation)
-            self.stats['total_observations'] += 1
-    
-    async def start(self):
-        """启动融合服务"""
+            self.stats["total_observations"] += 1
+
+    async def add_observations(self, observations: List[AsyncCameraObservation]) -> None:
+        if not observations:
+            return
+        async with self.buffer_lock:
+            self.observation_buffer.extend(observations)
+            self.stats["total_observations"] += len(observations)
+
+    async def start(self) -> None:
         if self.running:
             return
-        
         self.running = True
-        
-        # 启动融合任务
-        self.fusion_task = asyncio.create_task(
-            self._fusion_loop(),
-            name="fusion_loop"
-        )
-        
-        self.logger.info(f"异步融合服务已启动，融合间隔: {self.fusion_interval}s")
-    
-    async def stop(self):
-        """停止融合服务"""
+        self.fusion_task = asyncio.create_task(self._fusion_loop(), name="fusion_loop")
+        self.logger.info(f"异步融合服务已启动，聚合间隔: {self.fusion_interval}s")
+
+    async def stop(self) -> None:
         self.running = False
-        
         if self.fusion_task:
             self.fusion_task.cancel()
             try:
                 await self.fusion_task
             except asyncio.CancelledError:
                 pass
-        
         self.logger.info("异步融合服务已停止")
-    
-    async def _fusion_loop(self):
-        """主融合循环"""
+
+    async def _fusion_loop(self) -> None:
         try:
             while self.running:
-                start_time = time.time()
-                
-                # 获取并清空观测缓冲
+                t0 = time.time()
                 async with self.buffer_lock:
                     observations = self.observation_buffer.copy()
                     self.observation_buffer.clear()
-                
-                # 执行融合
-                if observations:
-                    fusion_result = await self.fusion_core.process_observations(observations)
-                    
-                    # 更新统计
-                    fusion_time = (time.time() - start_time) * 1000
-                    self.fusion_times.append(fusion_time)
-                    self.stats['total_fusions'] += 1
-                    self.stats['active_tracks'] = len(fusion_result.global_tracks)
-                    
-                    # 计算平均融合时间
-                    if len(self.fusion_times) > 100:
-                        self.fusion_times.pop(0)
-                    self.stats['avg_fusion_time_ms'] = sum(self.fusion_times) / len(self.fusion_times)
-                    
-                    # 计算融合FPS
-                    current_time = time.time()
-                    if current_time - self.last_stats_time >= 1.0:
-                        self.stats['fusion_fps'] = self.stats['total_fusions'] / (current_time - self.last_stats_time)
-                        self.last_stats_time = current_time
-                    
-                    # 处理融合结果（在完整系统中会发送到下游组件）
-                    await self._handle_fusion_result(fusion_result)
-                
-                # 等待下一个融合周期
-                await asyncio.sleep(self.fusion_interval)
-                
+
+                loop_ts = time.monotonic() if self.clock_domain == "monotonic" else time.time()
+                fusion_result = await self.fusion_core.process_observations(
+                    observations, frame_time=loop_ts
+                )
+
+                fusion_ms = (time.time() - t0) * 1000.0
+                self.fusion_times.append(fusion_ms)
+                if len(self.fusion_times) > 100:
+                    self.fusion_times.pop(0)
+
+                self.stats["total_fusions"] += 1
+                self.stats["active_tracks"] = len(fusion_result.global_tracks)
+                self.stats["avg_fusion_time_ms"] = sum(self.fusion_times) / len(self.fusion_times)
+
+                now = time.time()
+                if now - self.last_stats_time >= 1.0:
+                    self.stats["fusion_fps"] = self.stats["total_fusions"] / (now - self.last_stats_time)
+                    self.last_stats_time = now
+
+                await self._handle_fusion_result(fusion_result)
+
+                elapsed = time.time() - t0
+                await asyncio.sleep(max(0.005, self.fusion_interval - elapsed))
+
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             self.logger.error(f"融合循环异常: {e}", exc_info=True)
-    
-    async def _handle_fusion_result(self, result: AsyncFusionResult):
-        """处理融合结果"""
-        # 在完整系统中，这里会将结果发送到API服务或其他下游组件
-        self.logger.debug(
-            f"融合完成: {len(result.global_tracks)} 个活跃轨迹, "
-            f"处理时间: {result.fusion_info['processing_time_ms']:.2f}ms"
-        )
-    
+
+    async def _handle_fusion_result(self, result: AsyncFusionResult) -> None:
+        if self.on_result is not None:
+            res = self.on_result(result)
+            if asyncio.iscoroutine(res):
+                await res
+
     async def get_current_tracks(self) -> List[AsyncFusedTrack]:
-        """获取当前活跃轨迹"""
-        return [track for track in self.fusion_core.global_tracks.values()
-                if track.hit_streak >= self.fusion_core.min_hits]
-    
+        return [
+            t for t in self.fusion_core.global_tracks.values()
+            if t.hit_streak >= self.fusion_core.min_hits
+        ]
+
     async def get_stats(self) -> Dict[str, Any]:
-        """获取统计信息"""
         return self.stats.copy()
-    
+
     async def __aenter__(self):
-        """异步上下文管理器入口"""
         await self.start()
         return self
-        
+
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """异步上下文管理器出口"""
         await self.stop()
 
 
-# 便利函数
-async def create_async_fusion_service(fusion_interval: float = 0.1) -> AsyncFusionService:
-    """创建异步融合服务"""
-    service = AsyncFusionService(fusion_interval)
+async def create_async_fusion_service(
+    fusion_interval: float = 0.1,
+    clock_domain: str = "unix",
+) -> AsyncFusionService:
+    service = AsyncFusionService(fusion_interval=fusion_interval, clock_domain=clock_domain)
     await service.start()
     return service
-
-
-# 单独运行测试
-async def main():
-    """测试主函数"""
-    import sys
-    from pathlib import Path
-    
-    # 添加项目路径
-    sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-    
-    from mall_flow.utils import setup_logging
-    
-    setup_logging("INFO")
-    logger = get_logger("test_async_fusion")
-    
-    logger.info("🔗 测试异步融合服务")
-    
-    try:
-        async with AsyncFusionService(fusion_interval=0.5) as fusion_service:
-            logger.info("异步融合服务已启动")
-            
-            # 创建测试观测
-            for i in range(10):
-                obs = AsyncCameraObservation(
-                    camera_id=f"cam_{i % 3}",
-                    local_track_id=i,
-                    timestamp=time.time(),
-                    bbox=[100 + i*10, 100 + i*10, 200 + i*10, 200 + i*10],
-                    world_position=[10.0 + i, 20.0 + i],
-                    feature=np.random.random(256).astype(np.float32),
-                    confidence=0.8
-                )
-                
-                await fusion_service.add_observation(obs)
-                await asyncio.sleep(0.1)
-            
-            # 等待处理
-            await asyncio.sleep(2)
-            
-            # 获取结果
-            tracks = await fusion_service.get_current_tracks()
-            stats = await fusion_service.get_stats()
-            
-            logger.info(f"当前轨迹数: {len(tracks)}")
-            logger.info(f"性能统计: {stats}")
-            
-    except KeyboardInterrupt:
-        logger.info("收到中断信号")
-    except Exception as e:
-        logger.error(f"测试异常: {e}", exc_info=True)
-    
-    logger.info("测试完成")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())

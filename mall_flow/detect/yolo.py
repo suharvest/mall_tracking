@@ -58,28 +58,24 @@ class YOLODetector:
         self.logger.info(f"YOLO detector initialized with model '{model_name}' on device '{self.device}'")
 
     def track(self, frame: np.ndarray) -> List[Any]:
-        """对单帧进行检测和跟踪"""
-        # 强制重置tracker每n帧以确保正确初始化
-        if not hasattr(self, '_frame_count'):
+        """对单帧进行检测和跟踪（保持ByteTrack持久状态，不周期性重置）"""
+        if not hasattr(self, '_tracker_cfg'):
+            from pathlib import Path
+            repo_root = Path(__file__).resolve().parents[2]
+            cfg_path = repo_root / "configs" / "bytetrack_custom.yaml"
+            self._tracker_cfg = str(cfg_path) if cfg_path.exists() else "bytetrack.yaml"
             self._frame_count = 0
-            self.logger.info(f"初始化ByteTrack tracker，配置文件: /Users/harvest/project/mall_tracking/configs/bytetrack_custom.yaml")
-            
+            self.logger.info(f"初始化ByteTrack tracker，配置文件: {self._tracker_cfg}")
+
         self._frame_count += 1
-        
-        # 每30帧重置一次tracker来强制重新初始化
-        if self._frame_count % 30 == 1:
-            persist = False  # 强制重启tracker
-            self.logger.info(f"重置ByteTrack tracker (帧 {self._frame_count})")
-        else:
-            persist = True
-        
+
         results = self.model.track(
             source=frame,
-            persist=persist,
+            persist=True,
             conf=self.conf,
             iou=self.iou,
             classes=self.target_classes,
-            tracker='/Users/harvest/project/mall_tracking/configs/bytetrack_custom.yaml',
+            tracker=self._tracker_cfg,
             verbose=False,
             device=self.device
         )

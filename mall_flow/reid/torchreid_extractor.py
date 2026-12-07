@@ -16,8 +16,9 @@ from ..utils import get_logger
 class TorchReidExtractor:
     """使用torchreid库的OSNet特征提取器"""
     
-    def __init__(self, model_name: str = "osnet_x0_5", model_path: Optional[str] = None, device: str = "auto"):
+    def __init__(self, model_name: str = "osnet_x0_5", model_path: Optional[str] = None, device: str = "auto", strict_load: bool = False):
         self.logger = get_logger("torchreid_extractor")
+        self.strict_load = bool(strict_load)
         
         # 设备选择 - 基于性能测试，CPU对于ReID更优
         if device == "auto":
@@ -60,10 +61,12 @@ class TorchReidExtractor:
         
         # 默认权重路径
         if model_path is None:
-            model_path = "/Users/harvest/project/mall_tracking/models/reid/osnet_x0_5_msmt17_combineall_256x128.pth"
+            from pathlib import Path
+            repo_root = Path(__file__).resolve().parents[2]
+            model_path = str(repo_root / "models" / "reid" / "osnet_x0_5_msmt17_combineall_256x128.pth")
         
         # 加载权重
-        if os.path.exists(model_path):
+        if os.path.isfile(model_path):
             self.logger.info(f"加载权重: {model_path}")
             checkpoint = torch.load(model_path, map_location='cpu')
             
@@ -77,6 +80,9 @@ class TorchReidExtractor:
                     state_dict = checkpoint
             else:
                 state_dict = checkpoint
+
+            if self.strict_load and (not isinstance(state_dict, dict) or not state_dict):
+                raise RuntimeError(f"Re-ID 权重格式无效或为空: {model_path}")
             
             # 清理键名
             new_state_dict = {}
@@ -87,6 +93,12 @@ class TorchReidExtractor:
             
             # 加载权重
             missing_keys, unexpected_keys = model.load_state_dict(new_state_dict, strict=False)
+            if self.strict_load:
+                backbone_missing = [k for k in missing_keys if not k.startswith("classifier.")]
+                if backbone_missing or not new_state_dict:
+                    raise RuntimeError(
+                        f"Re-ID 权重未完整加载主干参数 ({len(backbone_missing)} missing): {model_path}"
+                    )
             
             if missing_keys:
                 self.logger.warning(f"缺失的键: {len(missing_keys)} 个")
@@ -95,6 +107,8 @@ class TorchReidExtractor:
             
             self.logger.info("权重加载完成")
         else:
+            if self.strict_load:
+                raise FileNotFoundError(f"Re-ID 权重文件不存在: {model_path}")
             self.logger.warning(f"权重文件不存在: {model_path}")
             self.logger.info("使用随机初始化权重")
         

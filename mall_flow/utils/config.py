@@ -144,6 +144,41 @@ class ConfigManager:
             return floor_config
         # 回退到摄像头配置中的布局
         return self.camera_config.get("floor_layout", {})
+
+    def get_resolved_floor_bounds(self) -> tuple[float, float, float, float]:
+        """单一权威解析楼层世界坐标边界 (min_x, min_y, max_x, max_y)，供融合与API共用"""
+        import math
+        layout = self.get_floor_layout() or {}
+        map_info = layout.get("map_info") if isinstance(layout.get("map_info"), dict) else {}
+        bounds = map_info.get("real_world_bounds")
+        if bounds is None:
+            bounds = layout.get("real_world_bounds")
+        if bounds is None:
+            bounds = layout.get("bounds")
+
+        def _num(v: Any) -> Optional[float]:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                return float(v)
+            return None
+
+        if isinstance(bounds, dict):
+            x0, x1 = _num(bounds.get("min_x")), _num(bounds.get("max_x"))
+            y0, y1 = _num(bounds.get("min_y")), _num(bounds.get("max_y"))
+            if None not in (x0, x1, y0, y1) and (x1 - x0) > 1e-3 and (y1 - y0) > 1e-3:
+                return (x0, y0, x1, y1)
+
+        dims = layout.get("dimensions")
+        if isinstance(dims, dict):
+            w, h = _num(dims.get("width")), _num(dims.get("height"))
+            if w is not None and h is not None and w > 1e-3 and h > 1e-3:
+                return (0.0, 0.0, w, h)
+
+        return (
+            0.0,
+            0.0,
+            float(os.getenv("FLOOR_WIDTH", 30.6)),
+            float(os.getenv("FLOOR_HEIGHT", 16.2)),
+        )
     
     def get_overlap_regions(self) -> Dict[str, Any]:
         """获取重叠区域配置"""

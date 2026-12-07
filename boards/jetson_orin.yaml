@@ -1,0 +1,12 @@
+backend: tensorrt
+device: cuda
+reid_device: cuda
+detector_input_size: 640
+detector_models:
+  default: models/yolo11n.engine
+  yolov8n: models/yolov8n.engine
+  yolov8s: models/yolov8s.engine
+  yolo11n: models/yolo11n.engine
+reid_model_path: models/reid/osnet_x0_5_256x128.engine
+reid_input_size: [256, 128]
+reid_dim: 512
