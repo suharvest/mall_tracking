@@ -247,6 +247,7 @@ class PipelineAPIGateway:
                         "velocity": track.get("velocity", {"vx": 0, "vy": 0}),
                         "cameras": track.get("cameras", []),
                         "confidence": track.get("confidence", 0.0),
+                        "trajectory": track.get("trajectory", []),
                         "last_seen": fusion_update.timestamp
                     }
                     for track in fusion_update.global_tracks

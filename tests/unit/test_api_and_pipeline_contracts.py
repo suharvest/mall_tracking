@@ -325,3 +325,68 @@ async def test_broadcaster_exits_cleanly_on_lifespan_cancel():
     broadcaster.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(broadcaster, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_server_side_trajectory_buffer_bounded_ordered_and_ws_serialized():
+    """验证后端 AsyncFusedTrack 有界真实历史轨迹缓冲（防静止抖动冲刷、<=60点、JSON 可序列化、WS/REST 零破坏）"""
+    import json
+    from mall_flow.api.async_main import PipelineAPIGateway
+    from mall_flow.fusion.async_service import AsyncCameraObservation, AsyncFusionCore
+
+    core = AsyncFusionCore(max_distance=2.0, min_hits=1, max_age_seconds=5.0)
+    feat = np.ones(128, dtype=np.float32)
+    feat /= np.linalg.norm(feat)
+
+    # 1. Stationary jitter (< 0.05m) should NOT flood the ring buffer
+    for step in range(10):
+        await core.process_observations(
+            [AsyncCameraObservation("camA", 1, 10.0 + step * 0.1, [0, 0, 50, 100], [2.0 + (step % 2) * 0.005, 3.0], feat, 0.9)],
+            frame_time=10.0 + step * 0.1,
+        )
+    track = next(iter(core.global_tracks.values()))
+    assert len(track.trajectory) == 1
+
+    # 2. Continuous movement over 80 steps must be ordered and capped at maxlen=60
+    for step in range(1, 85):
+        t = 12.0 + step * 0.2
+        x = 2.0 + step * 0.15
+        y = 3.0 + step * 0.05
+        res = await core.process_observations(
+            [AsyncCameraObservation("camA", 1, t, [0, 0, 50, 100], [x, y], feat, 0.9)],
+            frame_time=t,
+        )
+    assert len(res.global_tracks) == 1
+    tr = res.global_tracks[0]
+    traj = list(tr.trajectory)
+    assert len(traj) == 60
+    assert traj[0][0] < traj[-1][0] and traj[0][1] < traj[-1][1]
+
+    # 3. Verify WS _format_trajectory_update preserves existing contract and adds JSON-serializable trajectory
+    gw = PipelineAPIGateway()
+    upd = GlobalTrackUpdate(
+        timestamp=30.0,
+        global_tracks=[{
+            "global_id": tr.global_id,
+            "world_position": {"x": tr.world_position[0], "y": tr.world_position[1]},
+            "velocity": {"vx": tr.velocity[0], "vy": tr.velocity[1]},
+            "cameras": tr.cameras,
+            "confidence": tr.confidence,
+            "age": tr.age,
+            "hit_streak": tr.hit_streak,
+            "trajectory": traj,
+        }],
+        removed_tracks=[],
+        fusion_info={},
+        id_mapping={},
+        seq=42,
+    )
+    msg = gw._format_trajectory_update(upd, epoch="ep-trail")
+    encoded = json.dumps(msg)
+    decoded = json.loads(encoded)
+    assert decoded["type"] == "trajectory_update"
+    gt = decoded["data"]["global_tracks"][0]
+    assert gt["global_id"] == tr.global_id
+    assert "world_position" in gt and "velocity" in gt and "cameras" in gt
+    assert len(gt["trajectory"]) == 60
+    assert isinstance(gt["trajectory"][0][0], float)
