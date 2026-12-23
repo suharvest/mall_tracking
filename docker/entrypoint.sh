@@ -26,4 +26,12 @@ if [ "${INFERENCE_BACKEND:-}" = "tensorrt" ] || [ "${BOARD:-}" = "jetson_orin" ]
   fi
 fi
 
+# Warn clearly if mounted /opt/mall_tracking/models is missing required board files
+if [ -n "${BOARD:-}" ] && [ -f "/opt/mall_tracking/boards/${BOARD}.yaml" ]; then
+  if ! find /opt/mall_tracking/models -maxdepth 2 -type f \( -name '*.engine' -o -name '*.rknn' -o -name '*.pt' -o -name '*.pth' \) 2>/dev/null | grep -q .; then
+    echo "[entrypoint] ERROR: /opt/mall_tracking/models contains no runtime models for BOARD=${BOARD}." >&2
+    echo "[entrypoint] Run 'python3 scripts/download_models.py --board ${BOARD} --list' or supply a verified model manifest." >&2
+  fi
+fi
+
 exec python3 /opt/mall_tracking/run_pipeline.py "$@"

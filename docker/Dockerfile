@@ -24,6 +24,7 @@ COPY mall_flow ./mall_flow
 COPY boards ./boards
 COPY configs ./configs
 COPY eval ./eval
+COPY scripts ./scripts
 COPY run_pipeline.py ./run_pipeline.py
 COPY docker/entrypoint.sh /usr/local/bin/mallflow-entrypoint.sh
 RUN chmod +x /usr/local/bin/mallflow-entrypoint.sh \
