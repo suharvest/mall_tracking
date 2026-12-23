@@ -206,17 +206,18 @@ def download_entry(
 
 def format_listing(entries: List[Dict[str, Any]]) -> str:
     lines = [
-        "ID | Boards | Target | Commercial | Redistributable | Status | Weights License | Dataset License | SHA256"
+        "ID | Boards | Target | Commercial | Redistributable | OwnerApproved | Status | Weights License | Dataset License | SHA256"
     ]
     for e in entries:
         boards = ",".join(e.get("boards") or [])
         sha = e.get("sha256") or "UNPINNED"
         if len(sha) > 16 and sha != "UNPINNED":
             sha = sha[:12] + "..."
+        owner_approved = e.get("owner_approved", False)
         lines.append(
             f"{e.get('id')} | {boards} | {e.get('target_path')} | "
             f"{e.get('commercial_use')} | {e.get('commercial_redistributable', e.get('commercial_use'))} | "
-            f"{e.get('status')} | {e.get('weights_license')} | {e.get('dataset_license')} | {sha}"
+            f"{owner_approved} | {e.get('status')} | {e.get('weights_license')} | {e.get('dataset_license')} | {sha}"
         )
     return "\n".join(lines)
 

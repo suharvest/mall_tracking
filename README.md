@@ -2,7 +2,7 @@
 
 > **合规与资产范围说明（Commercial vs Research Archive）**
 > - 本仓库代码采用 **MIT** 许可，三层模型/素材许可清单详见 [LICENSES.md](LICENSES.md) 与 `configs/models_manifest.json` / `configs/demo_sources.csv`。
-> - 商用方案与默认容器演示（`docker-compose.jetson.yml` / `docker-compose.rk.yml`）使用 **Apache-2.0 YOLOX-Tiny + 零权重 MIT 外观直方图 Re-ID**、`configs/cameras_demo.yaml`（CC0 / Public Domain 演示片）与原创 MIT 底图 `configs/floor_layout_demo.yaml`（`mall_flow/api/static/images/demo_floor_plan.png`）。
+> - 商用方案与默认容器演示（`docker-compose.jetson.yml` / `docker-compose.rk.yml`）使用 **Apache-2.0 YOLOX-Tiny + Intel OpenVINO `person-reidentification-retail-0287`（经项目负责人批准接入，可通过 `REID_BACKEND=histogram` 切换回零权重 MIT 外观直方图回退）**、`configs/cameras_demo.yaml`（CC0 / Public Domain 演示片）与原创 MIT 底图 `configs/floor_layout_demo.yaml`（`mall_flow/api/static/images/demo_floor_plan.png`）。
 > - 仓库中保留的旧版 CITIC 资产（`mall_flow/api/static/images/floor_plan.png`、`configs/floor_layout.yaml`、`configs/homography/{HallWide,HallSeg,PC,PF,Showroom}_h.json`、`eval/datasets/citic_calibrated_bench.json`）衍生自 `GTEC-UDC/citic-mtmc-dataset`（**CC BY-NC-SA 4.0**），**仅作非商用研究与基准归档保留，不包含在商用方案的默认演示部署中**。
 
 基于多摄像头的实时人员追踪系统，采用**单进程异步流水线架构**，集成YOLOv8目标检测、ByteTrack多目标追踪、OSNet特征提取、多摄像头融合等技术，实现商场等场景的智能人流分析。

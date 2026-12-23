@@ -12,6 +12,7 @@ from .base import (
     DetectionBox,
     DetectorBackend,
     HistogramReIDExtractor,
+    ONNXReIDExtractor,
     ReIDBackend,
     decode_yolox,
     letterbox_bgr,
@@ -23,6 +24,7 @@ __all__ = [
     "DetectionBox",
     "DetectorBackend",
     "HistogramReIDExtractor",
+    "ONNXReIDExtractor",
     "ReIDBackend",
     "create_backend_bundle",
     "decode_yolox",
@@ -146,6 +148,16 @@ def _build_single_backend(
                 )
             if reid_backend == "histogram":
                 reid_extractor = HistogramReIDExtractor(expected_dim=reid_dim)
+            elif reid_backend == "onnx" or str(board_config.get("reid_model_path", "")).endswith(".onnx"):
+                reid_path = _resolve_path(
+                    board_config.get("reid_model_path", "models/reid/person_reid_retail_0287.onnx")
+                )
+                reid_extractor = ONNXReIDExtractor(
+                    model_path=reid_path,
+                    input_hw=reid_hw,
+                    expected_dim=reid_dim,
+                    preprocess_mode=reid_preprocess or "bgr_raw",
+                )
             else:
                 reid_path = _resolve_path(
                     board_config.get("reid_model_path", "models/reid/osnet_x0_5_msmt17_combineall_256x128.pth")
@@ -172,8 +184,18 @@ def _build_single_backend(
                 )
             if reid_backend == "histogram":
                 reid_extractor = HistogramReIDExtractor(expected_dim=reid_dim)
+            elif reid_backend == "onnx":
+                reid_path = _resolve_path(
+                    board_config.get("reid_model_path", "models/reid/person_reid_retail_0287.onnx")
+                )
+                reid_extractor = ONNXReIDExtractor(
+                    model_path=reid_path,
+                    input_hw=reid_hw,
+                    expected_dim=reid_dim,
+                    preprocess_mode=reid_preprocess or "bgr_raw",
+                )
             else:
-                reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/osnet_x0_5.engine"))
+                reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/person_reid_retail_0287_fp16.engine"))
                 reid_extractor = TRTReIDExtractor(
                     engine_path=reid_path,
                     input_hw=reid_hw,
@@ -196,8 +218,18 @@ def _build_single_backend(
                 )
             if reid_backend == "histogram":
                 reid_extractor = HistogramReIDExtractor(expected_dim=reid_dim)
+            elif reid_backend == "onnx":
+                reid_path = _resolve_path(
+                    board_config.get("reid_model_path", "models/reid/person_reid_retail_0287.onnx")
+                )
+                reid_extractor = ONNXReIDExtractor(
+                    model_path=reid_path,
+                    input_hw=reid_hw,
+                    expected_dim=reid_dim,
+                    preprocess_mode=reid_preprocess or "bgr_raw",
+                )
             else:
-                reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/osnet_x0_5.rknn"))
+                reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/person_reid_retail_0287_rk3588.rknn"))
                 reid_extractor = RKNNReIDExtractor(
                     model_path=reid_path,
                     input_hw=reid_hw,

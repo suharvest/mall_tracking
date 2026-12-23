@@ -1,7 +1,8 @@
 # Commercially compliant Jetson Orin board profile:
 # - Detector: Apache-2.0 YOLOX-Tiny (COCO 2017 CC BY 4.0 annotations; 3-layer disclosed)
-# - Re-ID: Zero-weight MIT spatial-stripe HSV+Lab histogram (no NC/academic Re-ID weights)
-#   Override REID_BACKEND=model once commercial Re-ID weights are approved.
+# - Re-ID: Intel OpenVINO OMZ person-reidentification-retail-0287 (FP32 IR -> clean ONNX -> TRT FP16;
+#   Code/Weights Apache-2.0 + Intel Global Human Rights Principles; dataset undisclosed per OMZ #4045/#4059/#4066,
+#   owner-approved for Item 216). Set REID_BACKEND=histogram for zero-weight MIT fallback.
 backend: tensorrt
 device: cuda
 reid_device: cuda
@@ -11,8 +12,8 @@ detector_models:
   default: models/yolox_tiny_coco_640.engine
   yolox_tiny: models/yolox_tiny_coco_640.engine
   yolox_s: models/yolox_s_coco_640.engine
-reid_backend: histogram
-reid_model_path: models/reid/person-reidentification-retail-0287.engine
+reid_backend: model
+reid_model_path: models/reid/person_reid_retail_0287_fp16.engine
 reid_preprocess: bgr_raw
 reid_input_size: [256, 128]
 reid_dim: 256

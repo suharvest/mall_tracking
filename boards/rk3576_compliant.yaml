@@ -1,4 +1,7 @@
-# Commercially compliant RK3576 board profile (YOLOX-Tiny + zero-weight MIT histogram Re-ID)
+# Commercially compliant RK3576 board profile:
+# - Detector: Apache-2.0 YOLOX-Tiny (RK3576 FP16 RKNN)
+# - Re-ID: Intel OpenVINO OMZ person-reidentification-retail-0287 (RK3576 FP16 RKNN; owner-approved for Item 216)
+#   Set REID_BACKEND=histogram for zero-weight MIT fallback.
 backend: rknn
 device: npu
 detector_input_size: 640
@@ -6,8 +9,8 @@ detector_format: yolox
 detector_models:
   default: models/yolox_tiny_coco_640_rk3576.rknn
   yolox_tiny: models/yolox_tiny_coco_640_rk3576.rknn
-reid_backend: histogram
-reid_model_path: models/reid/person-reidentification-retail-0287_rk3576.rknn
+reid_backend: model
+reid_model_path: models/reid/person_reid_retail_0287_rk3576.rknn
 reid_preprocess: bgr_uint8
 reid_input_size: [256, 128]
 reid_dim: 256
