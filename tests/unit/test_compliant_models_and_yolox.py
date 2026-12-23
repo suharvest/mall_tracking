@@ -421,6 +421,21 @@ def test_default_manifest_compliant_entries_and_blocks():
         assert dm.is_entry_commercial_allowed(entry) is True
         assert len(entry["sha256"]) == 64
         assert int(entry["bytes"]) > 0
+        assert entry["status"] == "published_cdn"
+        assert entry["url"].startswith(
+            "https://sensecraft-statics.seeed.cc/solution-app/mall_customer_flow/v1.0.1/models/"
+        )
+
+    demo_videos = manifest.get("demo_videos") or []
+    assert len(demo_videos) == 4
+    for dv in demo_videos:
+        assert dv["commercial_redistributable"] is True
+        assert dv["status"] == "published_cdn"
+        assert len(dv["sha256"]) == 64
+        assert int(dv["bytes"]) > 0
+        assert dv["url"].startswith(
+            "https://sensecraft-statics.seeed.cc/solution-app/mall_customer_flow/v1.0.1/demo-videos/"
+        )
 
     for ov_id in (
         "person_reid_retail_0287_onnx",

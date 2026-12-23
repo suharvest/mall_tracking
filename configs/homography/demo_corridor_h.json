@@ -2,8 +2,8 @@
   "camera_id": "CorridorCam",
   "license": "MIT (synthetic planar mapping for neutral 30x16m demo floorplan)",
   "homography_matrix": [
-    [0.00890625, 0.0, 10.6],
-    [0.0, 0.012222222222222223, 3.6],
+    [0.0078125, 0.0, 10.8],
+    [0.0, 0.014722222222222223, 1.6],
     [0.0, 0.0, 1.0]
   ]
 }

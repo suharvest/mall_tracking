@@ -323,6 +323,7 @@
     tiles: {},
     tracks: new Map(),     // gid -> track
     trails: new Map(),     // gid -> [{x,y}]
+    hoveredTrackId: null,  // gid hovered on floor canvas for crisp inspectability in dense crowds
     lastFusionSeq: null,   // server seq of the newest applied fusion snapshot (within fusionEpoch)
     fusionInfo: null,
     fusionAppliedAt: 0,    // client ms when the last newer snapshot was applied (freshness clock)
@@ -1028,38 +1029,126 @@
     }
 
     if (state.toggles.trails) {
+      const maxJumpM = 3.5;
       state.trails.forEach((trail, gid) => {
         if (trail.length < 2) return;
-        ctx.strokeStyle = colorFor(gid); ctx.lineWidth = 2; ctx.globalAlpha = 0.7;
+        const isHovered = state.hoveredTrackId === gid;
+        ctx.strokeStyle = colorFor(gid);
+        ctx.lineWidth = isHovered ? 2.6 : 1.5;
+        ctx.globalAlpha = isHovered ? 0.92 : 0.42;
         ctx.beginPath();
+        let prev = null;
         trail.forEach((p, i) => {
           const [px, py] = toCanvas(p.x, p.y);
-          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          if (i === 0 || (prev && Math.hypot(p.x - prev.x, p.y - prev.y) > maxJumpM)) {
+            ctx.moveTo(px, py);
+          } else {
+            ctx.lineTo(px, py);
+          }
+          prev = p;
         });
         ctx.stroke();
         ctx.globalAlpha = 1;
       });
     }
 
-    ctx.font = '600 12px ' + TOK.font;
-    ctx.textBaseline = 'middle';
+    const locatedTracks = [];
     state.tracks.forEach((tr) => {
       if (!tr.pos) return;
       const [tx, ty] = toCanvas(tr.pos.x, tr.pos.y);
       if (tr.drawX == null) { tr.drawX = tx; tr.drawY = ty; }
       tr.drawX += (tx - tr.drawX) * 0.25;
       tr.drawY += (ty - tr.drawY) * 0.25;
+      locatedTracks.push(tr);
+    });
+
+    const dense = locatedTracks.length > 18;
+    const isLowConf = (tr) => (isNum(tr.confidence) && tr.confidence < 0.45)
+      || (isNum(tr.hitStreak) && tr.hitStreak < CFG.confirmHitStreak);
+
+    // Draw markers first (low-confidence/tentative underneath, confirmed & hovered on top)
+    locatedTracks.forEach((tr) => {
       const color = colorFor(tr.gid);
-      ctx.beginPath(); ctx.arc(tr.drawX, tr.drawY, 7, 0, Math.PI * 2);
-      ctx.fillStyle = color; ctx.fill();
-      ctx.lineWidth = 2; ctx.strokeStyle = TOK['bg-container']; ctx.stroke();
-      const label = '#' + tr.gid;
-      const lw = ctx.measureText(label).width + 8;
-      ctx.fillStyle = TOK['bg-container']; ctx.globalAlpha = 0.9;
-      ctx.fillRect(tr.drawX + 10, tr.drawY - 9, lw, 18);
-      ctx.globalAlpha = 1;
+      const hovered = state.hoveredTrackId === tr.gid;
+      const low = isLowConf(tr) && !hovered;
+      const r = hovered ? 7.5 : (low ? 3.5 : (dense ? 5 : 6.5));
+      ctx.globalAlpha = low ? 0.55 : 0.95;
+      ctx.beginPath();
+      ctx.arc(tr.drawX, tr.drawY, r, 0, Math.PI * 2);
       ctx.fillStyle = color;
-      ctx.fillText(label, tr.drawX + 14, tr.drawY);
+      ctx.fill();
+      ctx.lineWidth = hovered ? 2.5 : 1.5;
+      ctx.strokeStyle = TOK['bg-container'];
+      ctx.stroke();
+      if (hovered) {
+        ctx.beginPath();
+        ctx.arc(tr.drawX, tr.drawY, r + 4, 0, Math.PI * 2);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    });
+
+    // Collision-free #ID labels clamped inside canvas bounds (hovered -> multi-cam -> high conf)
+    const labelOrder = locatedTracks.slice().sort((a, b) => {
+      if (a.gid === state.hoveredTrackId) return -1;
+      if (b.gid === state.hoveredTrackId) return 1;
+      const mcA = (a.cameras && a.cameras.length > 1) ? 1 : 0;
+      const mcB = (b.cameras && b.cameras.length > 1) ? 1 : 0;
+      if (mcA !== mcB) return mcB - mcA;
+      const cA = isNum(a.confidence) ? a.confidence : 0;
+      const cB = isNum(b.confidence) ? b.confidence : 0;
+      if (Math.abs(cA - cB) > 0.05) return cB - cA;
+      return (b.hitStreak || 0) - (a.hitStreak || 0);
+    });
+
+    const placedBoxes = [];
+    const pad = 3;
+    const lh = 16;
+    const margin = 4;
+    const overlapsAny = (box) => placedBoxes.some(
+      (b) => box.x1 - pad < b.x2 && box.x2 + pad > b.x1 && box.y1 - pad < b.y2 && box.y2 + pad > b.y1,
+    );
+
+    ctx.font = '600 11px ' + TOK.font;
+    ctx.textBaseline = 'middle';
+    labelOrder.forEach((tr) => {
+      const hovered = state.hoveredTrackId === tr.gid;
+      if (!hovered && dense && isLowConf(tr)) return;
+      const confSuffix = hovered && isNum(tr.confidence) ? ' ' + Math.round(tr.confidence * 100) + '%' : '';
+      const label = '#' + tr.gid + confSuffix;
+      const lw = Math.ceil(ctx.measureText(label).width) + 8;
+      const candidates = [
+        { x: tr.drawX + 9, y: tr.drawY - lh / 2 },
+        { x: tr.drawX - 9 - lw, y: tr.drawY - lh / 2 },
+        { x: tr.drawX - lw / 2, y: tr.drawY - 9 - lh },
+        { x: tr.drawX - lw / 2, y: tr.drawY + 9 },
+      ];
+      let chosen = null;
+      for (let i = 0; i < candidates.length; i += 1) {
+        const x1 = Math.max(margin, Math.min(W - lw - margin, candidates[i].x));
+        const y1 = Math.max(margin, Math.min(H - lh - margin, candidates[i].y));
+        const box = { x1, y1, x2: x1 + lw, y2: y1 + lh };
+        if (hovered || !overlapsAny(box)) {
+          chosen = box;
+          break;
+        }
+      }
+      if (!chosen) return;
+      placedBoxes.push(chosen);
+      const color = colorFor(tr.gid);
+      ctx.fillStyle = TOK['bg-container'];
+      ctx.globalAlpha = hovered ? 0.96 : 0.88;
+      ctx.fillRect(chosen.x1, chosen.y1, lw, lh);
+      ctx.globalAlpha = 1;
+      if (hovered) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(chosen.x1 + 0.5, chosen.y1 + 0.5, lw - 1, lh - 1);
+      }
+      ctx.fillStyle = color;
+      ctx.fillText(label, chosen.x1 + 4, chosen.y1 + lh / 2);
     });
   }
 
@@ -1208,6 +1297,24 @@
       state.trails.forEach((trail) => { while (trail.length > state.trailLength) trail.shift(); });
     });
     $('clear-trails').addEventListener('click', () => state.trails.clear());
+    const canvas = floorCanvas();
+    if (canvas) {
+      canvas.addEventListener('mousemove', (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const mx = (ev.clientX - rect.left) * (canvas.width / rect.width);
+        const my = (ev.clientY - rect.top) * (canvas.height / rect.height);
+        let bestId = null;
+        let bestDist = 14;
+        state.tracks.forEach((tr) => {
+          if (tr.drawX == null || tr.drawY == null) return;
+          const d = Math.hypot(tr.drawX - mx, tr.drawY - my);
+          if (d < bestDist) { bestDist = d; bestId = tr.gid; }
+        });
+        state.hoveredTrackId = bestId;
+      });
+      canvas.addEventListener('mouseleave', () => { state.hoveredTrackId = null; });
+    }
     window.addEventListener('resize', drawTrend);
   }
 
