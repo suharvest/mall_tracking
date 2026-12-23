@@ -15,6 +15,7 @@ import pytest
 
 from mall_flow.backends import (
     HistogramReIDExtractor,
+    ONNXReIDExtractor,
     create_backend_bundle,
     decode_yolox,
     letterbox_bgr,
@@ -198,13 +199,88 @@ def test_histogram_reid_extractor_discrimination_and_contracts():
     assert reid.extract_feature(red_top_blue_bot) is None
 
 
+def test_onnx_reid_extractor_0287_preprocessing_and_l2_norm(monkeypatch):
+    """Verify ONNXReIDExtractor enforces [1,3,256,128]->[1,256], preserves raw BGR 0-255 for 0287, and L2-normalizes."""
+    import sys
+    import types
+
+    captured = {}
+
+    class FakeIO:
+        def __init__(self, name, shape):
+            self.name = name
+            self.shape = shape
+
+    class FakeSession:
+        def __init__(self, path, providers=None):
+            self.path = path
+            self.providers = providers
+
+        def get_inputs(self):
+            return [FakeIO("data", [1, 3, 256, 128])]
+
+        def get_outputs(self):
+            return [FakeIO("reid_embedding", [1, 256])]
+
+        def run(self, out_names, feed):
+            captured["inp"] = feed["data"].copy()
+            vec = np.arange(1, 257, dtype=np.float32).reshape(1, 256)
+            return [vec]
+
+    fake_ort = types.SimpleNamespace(InferenceSession=FakeSession)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    reid = ONNXReIDExtractor("dummy_0287.onnx", input_hw=(256, 128), expected_dim=256, preprocess_mode="bgr_raw")
+    crop = np.full((120, 60, 3), [185, 95, 25], dtype=np.uint8)
+    feat = reid.extract_feature(crop)
+    assert feat is not None and feat.shape == (256,)
+    assert abs(float(np.linalg.norm(feat)) - 1.0) < 1e-5
+    assert captured["inp"].shape == (1, 3, 256, 128)
+    assert abs(float(captured["inp"][0, 0, 0, 0]) - 185.0) < 1e-4  # B channel raw 0-255
+    assert abs(float(captured["inp"][0, 2, 0, 0]) - 25.0) < 1e-4   # R channel raw 0-255
+    assert reid.extract_feature(None) is None
+    assert reid.extract_feature(np.zeros((4, 4, 3), dtype=np.uint8)) is None
+    reid.close()
+    assert reid.extract_feature(crop) is None
+
+
 def test_compliant_board_profiles_and_demo_configs_load(monkeypatch):
-    """Verify compliant board configs, demo cameras/floorplan/homographies, and SOURCES.csv."""
-    for board_name in ("jetson_orin_compliant", "rk3576_compliant", "rk3588_compliant"):
+    """Verify compliant board configs default to OpenVINO 0287 Re-ID with histogram fallback, and demo configs load."""
+    expected_reid = {
+        "jetson_orin_compliant": ("models/reid/person_reid_retail_0287_fp16.engine", "bgr_raw"),
+        "rk3576_compliant": ("models/reid/person_reid_retail_0287_rk3576.rknn", "bgr_uint8"),
+        "rk3588_compliant": ("models/reid/person_reid_retail_0287_rk3588.rknn", "bgr_uint8"),
+    }
+    for board_name, (exp_path, exp_prep) in expected_reid.items():
         cfg = load_board_config(board_name)
         assert cfg["detector_format"] == "yolox"
-        assert cfg["reid_backend"] == "histogram"
+        assert cfg["reid_backend"] == "model"
+        assert cfg["reid_model_path"] == exp_path
+        assert cfg["reid_preprocess"] == exp_prep
+        assert cfg["reid_input_size"] == [256, 128]
+        assert cfg["reid_dim"] == 256
         assert "yolox_tiny" in cfg["detector_models"]
+
+    # Verify REID_BACKEND=histogram override works cleanly without touching hardware Re-ID model
+    import mall_flow.backends.tensorrt_backend as trt_mod
+
+    class FakeTRTDet:
+        def __init__(self, *a, **kw):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(trt_mod, "TRTPersonDetector", FakeTRTDet)
+    monkeypatch.setenv("REID_BACKEND", "histogram")
+    bundle = create_backend_bundle(
+        {"EntranceCam": {"model_key": "yolox_tiny"}},
+        board="jetson_orin_compliant",
+    )
+    assert isinstance(bundle.reid_extractor, HistogramReIDExtractor)
+    assert bundle.reid_extractor.expected_dim == 256
+    bundle.close()
+    monkeypatch.delenv("REID_BACKEND", raising=False)
 
     # Verify demo floor layout and cameras load cleanly via ConfigManager
     monkeypatch.setenv("CAMERAS_CONFIG", str(REPO_ROOT / "configs" / "cameras_demo.yaml"))
@@ -328,14 +404,34 @@ def test_download_models_commercial_redistributable_gate_and_base_url(tmp_path):
 
 
 def test_default_manifest_compliant_entries_and_blocks():
-    """Verify repo configs/models_manifest.json enforces strict red lines on AGPL/NC models."""
+    """Verify repo configs/models_manifest.json pins YOLOX + owner-approved 0287 while strictly blocking AGPL/NC/legacy-0267."""
     manifest = dm.load_manifest(dm.DEFAULT_MANIFEST)
     by_id = {m["id"]: m for m in manifest["models"]}
 
-    assert by_id["yolox_tiny_coco_640_onnx"]["commercial_redistributable"] is True
-    assert len(by_id["yolox_tiny_coco_640_onnx"]["sha256"]) == 64
+    for allowed_id in (
+        "yolox_tiny_coco_640_onnx",
+        "yolox_tiny_coco_640_rk3576",
+        "yolox_tiny_coco_640_rk3588",
+        "person_reid_retail_0287_onnx",
+        "person_reid_retail_0287_rk3576",
+        "person_reid_retail_0287_rk3588",
+    ):
+        entry = by_id[allowed_id]
+        assert entry["commercial_redistributable"] is True
+        assert dm.is_entry_commercial_allowed(entry) is True
+        assert len(entry["sha256"]) == 64
+        assert int(entry["bytes"]) > 0
 
-    # All AGPL / MSMT17 / undisclosed-dataset models MUST remain commercial_redistributable=False
+    for ov_id in (
+        "person_reid_retail_0287_onnx",
+        "person_reid_retail_0287_rk3576",
+        "person_reid_retail_0287_rk3588",
+    ):
+        assert by_id[ov_id].get("owner_approved") is True
+        assert "#4045" in by_id[ov_id]["dataset_license"]
+        assert "Human Rights" in by_id[ov_id]["weights_license"]
+
+    # All AGPL / MSMT17 / legacy broken opset-9 0267 models MUST remain commercial_redistributable=False
     for blocked_id in (
         "yolo11n_pt",
         "yolov8n_onnx",

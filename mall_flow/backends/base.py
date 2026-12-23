@@ -373,3 +373,68 @@ class HistogramReIDExtractor:
 
     def close(self) -> None:
         self._closed = True
+
+
+_IMAGENET_MEAN_CHW = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+_IMAGENET_STD_CHW = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+
+class ONNXReIDExtractor:
+    """ONNXRuntime CPU/CUDA Re-ID 特征提取器（支持 OpenVINO 0287 bgr_raw 与 imagenet_rgb）"""
+
+    def __init__(
+        self,
+        model_path: str,
+        input_hw: Tuple[int, int] = (256, 128),
+        expected_dim: int = 256,
+        preprocess_mode: str = "bgr_raw",
+        providers: Optional[List[str]] = None,
+    ):
+        import onnxruntime as ort
+
+        self.input_hw = (int(input_hw[0]), int(input_hw[1]))
+        self.expected_dim = int(expected_dim)
+        mode = (preprocess_mode or "bgr_raw").strip().lower()
+        if mode not in ("bgr_raw", "imagenet_rgb"):
+            raise ValueError(f"不支持的 ONNX Re-ID preprocess_mode={preprocess_mode!r}")
+        self.preprocess_mode = mode
+        self._closed = False
+        self.session = ort.InferenceSession(
+            str(model_path),
+            providers=providers or ["CPUExecutionProvider"],
+        )
+        inputs = self.session.get_inputs()
+        outputs = self.session.get_outputs()
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise ValueError(f"期望单输入单输出 ONNX Re-ID 模型，实际 in={len(inputs)} out={len(outputs)}")
+        self.input_name = inputs[0].name
+        self.output_name = outputs[0].name
+        expected_in = [1, 3, self.input_hw[0], self.input_hw[1]]
+        actual_in = list(inputs[0].shape)
+        if actual_in != expected_in:
+            raise ValueError(f"ONNX Re-ID 输入形状不匹配: 期望 {expected_in}, 实际 {actual_in}")
+        actual_out = list(outputs[0].shape)
+        if actual_out != [1, self.expected_dim]:
+            raise ValueError(f"ONNX Re-ID 输出形状不匹配: 期望 [1, {self.expected_dim}], 实际 {actual_out}")
+
+    def extract_feature(self, crop_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        if self._closed or crop_bgr is None or getattr(crop_bgr, "size", 0) == 0:
+            return None
+        if crop_bgr.ndim != 3 or crop_bgr.shape[2] != 3 or crop_bgr.shape[0] < 8 or crop_bgr.shape[1] < 8:
+            return None
+        h, w = self.input_hw
+        resized = cv2.resize(crop_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
+        if self.preprocess_mode == "bgr_raw":
+            inp = np.ascontiguousarray(resized.transpose(2, 0, 1)[None], dtype=np.float32)
+        else:
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
+            inp = np.ascontiguousarray((rgb[None] - _IMAGENET_MEAN_CHW) / _IMAGENET_STD_CHW, dtype=np.float32)
+        out = self.session.run([self.output_name], {self.input_name: inp})[0]
+        return sanitize_embedding(out, expected_dim=self.expected_dim)
+
+    def extract_batch(self, crops_bgr: List[Optional[np.ndarray]]) -> List[Optional[np.ndarray]]:
+        return [self.extract_feature(c) for c in crops_bgr]
+
+    def close(self) -> None:
+        self._closed = True
+        self.session = None

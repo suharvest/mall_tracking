@@ -11,6 +11,7 @@ if [ "${INFERENCE_BACKEND:-}" = "tensorrt" ] || [[ "${BOARD:-}" == jetson* ]]; t
       "/opt/mall_tracking/models/yolov8n.onnx|/opt/mall_tracking/models/yolov8n.engine" \
       "/opt/mall_tracking/models/yolov8s.onnx|/opt/mall_tracking/models/yolov8s.engine" \
       "/opt/mall_tracking/models/yolo11n.onnx|/opt/mall_tracking/models/yolo11n.engine" \
+      "/opt/mall_tracking/models/reid/person_reid_retail_0287.onnx|/opt/mall_tracking/models/reid/person_reid_retail_0287_fp16.engine" \
       "/opt/mall_tracking/models/reid/person-reidentification-retail-0287.onnx|/opt/mall_tracking/models/reid/person-reidentification-retail-0287.engine" \
       "/opt/mall_tracking/models/reid/osnet_x0_5.onnx|/opt/mall_tracking/models/reid/osnet_x0_5_256x128.engine"
     do
@@ -20,7 +21,7 @@ if [ "${INFERENCE_BACKEND:-}" = "tensorrt" ] || [[ "${BOARD:-}" == jetson* ]]; t
         echo "[entrypoint] Building TensorRT FP16 engine: $eng_p"
         if "$TRTEXEC" --onnx="$onnx_p" --saveEngine="$tmp_eng" --fp16 \
           --memPoolSize="workspace:${TRT_WORKSPACE_MB:-512}" \
-          --builderOptimizationLevel="${TRT_OPT_LEVEL:-2}" \
+          --builderOptimizationLevel="${TRT_OPT_LEVEL:-0}" \
           --skipInference; then
           mv -f "$tmp_eng" "$eng_p"
         else
