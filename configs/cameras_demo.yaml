@@ -1,0 +1,73 @@
+# Demo & RTSP Stream Configuration Template
+# Usage:
+#   CAMERAS_CONFIG=configs/cameras_demo.yaml python3 run_pipeline.py
+# Or override stream URLs with RTSP cameras (H.264 recommended):
+#   Uniview : rtsp://admin:password@192.168.1.64:554/media/video1
+#   Hikvision: rtsp://admin:password@192.168.1.64:554/Streaming/Channels/101
+#   Dahua   : rtsp://admin:password@192.168.1.64:554/cam/realmonitor?channel=1&subtype=0
+#
+# For local MP4 playback inside Docker, mount ./data:/opt/mall_tracking/data:ro
+# and place royalty-free / self-recorded demo clips under data/demo/.
+
+cameras:
+  EntranceCam:
+    name: "Entrance Camera"
+    url: "${DEMO_CAM1_URL:-data/demo/sample_entrance.mp4}"
+    fps: 10
+    loop: true
+    model_key: "yolov8n"
+    position: [29.93, 12.63, 3.0]
+    image:
+      width: 1280
+      height: 720
+      roi: [[0, 0], [1280, 720]]
+    visibility_polygon: [
+      [29.93596, 12.632039],
+      [23.999998, 13.389382],
+      [24.080468, 7.535235],
+      [22.382633, 5.4602124],
+      [27.322939, 5.4570824],
+      [27.322944, 0.0682237],
+      [30.315688, 0.10789712],
+      [30.315688, 11.71000712]
+    ]
+    adjacent_cameras: ["CorridorCam"]
+    calibration_quality: 0.90
+
+  CorridorCam:
+    name: "Corridor Camera"
+    url: "${DEMO_CAM2_URL:-data/demo/sample_corridor.mp4}"
+    fps: 10
+    loop: true
+    model_key: "yolov8n"
+    position: [2.47, 6.81, 2.5]
+    image:
+      width: 1280
+      height: 720
+      roi: [[0, 0], [1280, 720]]
+    visibility_polygon: [
+      [2.0427183, 6.8612443],
+      [3.6, 5.461306],
+      [20.964981, 5.4613195],
+      [20.964981, 5.935412],
+      [30.299, 5.5862951],
+      [30.299, 6.660],
+      [20.964985, 6.7354523],
+      [20.964987, 7.1587543],
+      [3.6, 7.1623567]
+    ]
+    adjacent_cameras: ["EntranceCam"]
+    calibration_quality: 0.90
+
+fusion:
+  max_position_error: 1.5
+  max_speed: 2.5
+  max_acceleration: 3.0
+  reid_threshold: 0.7
+  spatial_weight: 0.6
+  appearance_weight: 0.4
+  observation_buffer_size: 2.0
+  time_alignment_tolerance: 0.1
+  track_max_age: 10.0
+  track_min_length: 3
+  merge_distance_threshold: 0.5

@@ -1,10 +1,72 @@
 """配置管理模块"""
 
 import os
+import re
 import yaml
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional
 from dotenv import load_dotenv
+
+from .logger import get_logger
+
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "rtmps://")
+
+
+def expand_env_vars(value: str, env: Optional[Mapping[str, str]] = None) -> str:
+    """Expand ${VAR} and ${VAR:-default} placeholders without shell evaluation."""
+    source = os.environ if env is None else env
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        default = match.group(2)
+        val = source.get(name)
+        if val is not None and val != "":
+            return val
+        if default is not None:
+            return default
+        return match.group(0)
+
+    return _ENV_VAR_RE.sub(_replace, value)
+
+
+def _expand_camera_urls(
+    config: Dict[str, Any], env: Optional[Mapping[str, str]] = None
+) -> Dict[str, Any]:
+    """Expand environment placeholders in camera stream URLs."""
+    cameras = config.get("cameras")
+    if isinstance(cameras, dict):
+        for cam_cfg in cameras.values():
+            if isinstance(cam_cfg, dict) and isinstance(cam_cfg.get("url"), str):
+                cam_cfg["url"] = expand_env_vars(cam_cfg["url"], env=env)
+    return config
+
+
+def validate_camera_sources(
+    camera_config: Dict[str, Any], base_dir: Optional[Path] = None
+) -> List[str]:
+    """Return human-readable issues for camera URLs (empty, unresolved, or missing local file)."""
+    issues: List[str] = []
+    root = base_dir or Path.cwd()
+    for cam_id, cfg in (camera_config or {}).items():
+        url = (cfg.get("url") or "").strip() if isinstance(cfg, dict) else ""
+        if not url:
+            issues.append(f"camera '{cam_id}': empty stream url")
+            continue
+        if _ENV_VAR_RE.search(url):
+            issues.append(f"camera '{cam_id}': unresolved environment variable in url '{url}'")
+            continue
+        if url.lower().startswith(_STREAM_SCHEMES):
+            continue
+        candidate = Path(url)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if not candidate.exists():
+            issues.append(
+                f"camera '{cam_id}': local video file not found: '{url}' "
+                "(set RTSP URL via environment variable or CAMERAS_CONFIG=configs/cameras_demo.yaml)"
+            )
+    return issues
 
 
 def load_config(config_path: str) -> Dict[str, Any]:
@@ -29,7 +91,9 @@ def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
         "zmq_uri": os.getenv("ZMQ_URI", "ipc:///tmp/mall.zmq"),
         "duckdb_path": os.getenv("DUCKDB_PATH", "./data/mall.duckdb"),
         "grpc_port": int(os.getenv("GRPC_PORT", "50051")),
+        "api_host": os.getenv("API_HOST", "127.0.0.1"),
         "api_port": int(os.getenv("API_PORT", "8000")),
+        "cameras_config": os.getenv("CAMERAS_CONFIG", ""),
         "dashboard_port": int(os.getenv("DASHBOARD_PORT", "3000")),
         
         # 算法参数
@@ -61,12 +125,30 @@ def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
 class ConfigManager:
     """配置管理器"""
     
-    def __init__(self, config_dir: str = "configs"):
+    def __init__(self, config_dir: str = "configs", cameras_config_path: Optional[str] = None):
         self.config_dir = Path(config_dir)
+        self.logger = get_logger("config")
+        self._cameras_config_override: Optional[Path] = (
+            Path(cameras_config_path) if cameras_config_path else None
+        )
         self._env_config: Optional[Dict[str, Any]] = None
         self._camera_config: Optional[Dict[str, Any]] = None
         self._floor_layout_config: Optional[Dict[str, Any]] = None
         self._fusion_config: Optional[Dict[str, Any]] = None
+
+    def set_cameras_config_path(self, path: Optional[str]) -> None:
+        """Override camera YAML path and clear cached camera/fusion configs."""
+        self._cameras_config_override = Path(path) if path else None
+        self._camera_config = None
+        self._fusion_config = None
+
+    def _resolve_cameras_config_path(self) -> Path:
+        if self._cameras_config_override is not None:
+            return self._cameras_config_override
+        env_path = (os.getenv("CAMERAS_CONFIG") or "").strip()
+        if env_path:
+            return Path(env_path)
+        return self.config_dir / "cameras_enhanced.yaml"
     
     @property
     def env_config(self) -> Dict[str, Any]:
@@ -81,12 +163,12 @@ class ConfigManager:
     def camera_config(self) -> Dict[str, Any]:
         """获取摄像头配置"""
         if self._camera_config is None:
-            # 强制只使用增强版配置，移除对cams.yaml的兼容
-            config_path = self.config_dir / "cameras_enhanced.yaml"
+            config_path = self._resolve_cameras_config_path()
             if not config_path.exists():
-                self.logger.error(f"核心配置文件 'cameras_enhanced.yaml' 不存在于 {self.config_dir}！")
-                return {"cameras": {}} # 返回一个空的有效结构
-            self._camera_config = load_config(str(config_path))
+                self.logger.error(f"摄像头配置文件不存在: {config_path}")
+                return {"cameras": {}}
+            loaded = load_config(str(config_path)) or {}
+            self._camera_config = _expand_camera_urls(loaded)
         return self._camera_config
     
     @property

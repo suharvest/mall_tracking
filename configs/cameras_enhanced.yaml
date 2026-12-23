@@ -1,8 +1,9 @@
-# CITIC-MTMC摄像头配置增强版
+# 多摄像头标定配置（默认从环境变量或本地 data/demo/ 目录读取，避免写死外部私有数据集路径）
+# Override any camera with RTSP or local MP4 via CAM_*_URL, or switch to configs/cameras_demo.yaml via CAMERAS_CONFIG.
 cameras:
   HallWide:
     # 基础配置
-    url: "../citic-mtmc-dataset/capture1/HallWide.mp4"
+    url: "${CAM_HALLWIDE_URL:-data/demo/HallWide.mp4}"
     fps: 10
     loop: true
     model_key: "yolov8n"  # 新增：指定使用的YOLO模型
@@ -55,7 +56,7 @@ cameras:
     homography_path: "configs/homography/HallWide_h.json"
     
   HallSeg:
-    url: "../citic-mtmc-dataset/capture1/HallSeg.mp4"
+    url: "${CAM_HALLSEG_URL:-data/demo/HallSeg.mp4}"
     fps: 25
     loop: true
     model_key: "yolov8n"  # 新增：指定使用的YOLO模型
@@ -87,7 +88,7 @@ cameras:
     homography_path: "configs/homography/HallSeg_h.json"
     
   PC:
-    url: "../citic-mtmc-dataset/capture1/PC.mp4"
+    url: "${CAM_PC_URL:-data/demo/PC.mp4}"
     fps: 12
     loop: true
     model_key: "yolov8s"  # 新增：重点区域使用更精确的模型
@@ -120,7 +121,7 @@ cameras:
     homography_path: "configs/homography/PC_h.json"
     
   PF:
-    url: "../citic-mtmc-dataset/capture1/PF.mp4"
+    url: "${CAM_PF_URL:-data/demo/PF.mp4}"
     fps: 12
     loop: true
     model_key: "yolov8n"  # 新增：指定使用的YOLO模型
@@ -152,7 +153,7 @@ cameras:
     homography_path: "configs/homography/PF_h.json"
     
   Showroom:
-    url: "../citic-mtmc-dataset/capture1/Showroom.mp4"
+    url: "${CAM_SHOWROOM_URL:-data/demo/Showroom.mp4}"
     fps: 10
     loop: true
     model_key: "yolov8s"  # 新增：重点展示区域使用更精确的模型

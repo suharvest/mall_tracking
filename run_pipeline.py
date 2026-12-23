@@ -2,6 +2,8 @@
 """异步流水线主启动脚本 - 单进程高性能版本"""
 
 import asyncio
+import ipaddress
+import os
 import time
 import signal
 import sys
@@ -17,7 +19,43 @@ import threading
 sys.path.insert(0, str(Path(__file__).parent))
 
 from mall_flow.utils import setup_logging, get_logger, config_manager
+from mall_flow.utils.config import validate_camera_sources
 from mall_flow.api.async_main import app as fastapi_app, gateway as api_gateway
+
+_STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "rtmps://")
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True if host resolves syntactically to a loopback interface."""
+    norm = (host or "").strip().lower().strip("[]")
+    if norm == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_api_bind(
+    cli_host: Optional[str] = None,
+    cli_port: Optional[int] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[str, int]:
+    """Resolve API host/port with precedence: CLI > env > safe loopback default."""
+    source = os.environ if env is None else env
+    raw_host = cli_host if cli_host is not None else source.get("API_HOST", "127.0.0.1")
+    host = (raw_host or "").strip()
+    if not host:
+        raise ValueError("API_HOST must be a non-empty hostname or IP address")
+
+    raw_port = cli_port if cli_port is not None else source.get("API_PORT", "8000")
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"API_PORT must be an integer, got {raw_port!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"API_PORT must be in 1..65535, got {port}")
+    return host, port
 
 # 定义数据包结构
 @dataclass
@@ -74,16 +112,25 @@ class GlobalTrackUpdate:
 class AsyncPipeline:
     """异步流水线管理器"""
     
-    def __init__(self, backend: Optional[str] = None, board: Optional[str] = None):
-        import os
+    def __init__(
+        self,
+        backend: Optional[str] = None,
+        board: Optional[str] = None,
+        api_host: Optional[str] = None,
+        api_port: Optional[int] = None,
+        cameras_config: Optional[str] = None,
+    ):
         import uuid
         self.logger = get_logger("async_pipeline")
         self.running = False
         self.epoch: str = uuid.uuid4().hex
+        if cameras_config:
+            config_manager.set_cameras_config_path(cameras_config)
         self.world_bounds: Tuple[float, float, float, float] = config_manager.get_resolved_floor_bounds()
         self._fusion_seq_counter: int = 0
         self._det_seq_counters: Dict[str, int] = {}
         _ = config_manager.env_config
+        self.api_host, self.api_port = resolve_api_bind(cli_host=api_host, cli_port=api_port)
         cli_norm = (backend or "").strip().lower()
         env_norm = (os.getenv("INFERENCE_BACKEND") or "").strip().lower()
         eff_backend = cli_norm or env_norm
@@ -119,6 +166,8 @@ class AsyncPipeline:
         # 加载摄像头配置
         self.camera_config = config_manager.get_cameras_config()
         self.camera_ids = list(self.camera_config.keys())
+        for issue in validate_camera_sources(self.camera_config):
+            self.logger.warning(f"摄像头源配置警告: {issue}")
         
         self.logger.info(f"初始化异步流水线, 摄像头: {self.camera_ids}")
 
@@ -163,6 +212,13 @@ class AsyncPipeline:
             try:
                 # 使用PyAV打开视频流 (延迟打开)
                 if container is None:
+                    if not url.lower().startswith(_STREAM_SCHEMES) and not Path(url).exists():
+                        self.logger.error(
+                            f"摄像头 {camera_id} 本地视频文件不存在: {url} "
+                            "(请配置 RTSP 流、设置对应 CAM_*_URL 环境变量或使用 CAMERAS_CONFIG=configs/cameras_demo.yaml)"
+                        )
+                        await asyncio.sleep(5.0)
+                        continue
                     container = av.open(url)
                     video_stream = container.streams.video[0]
                     
@@ -643,14 +699,18 @@ class AsyncPipeline:
 
     async def start_api_server(self):
         """启动FastAPI服务器"""
-        import os
         import uvicorn
 
         # 将流水线引用注入到API网关
         api_gateway.set_pipeline(self)
 
-        api_host = os.getenv("API_HOST", "127.0.0.1")
-        api_port = int(os.getenv("API_PORT", "8000"))
+        api_host = self.api_host
+        api_port = self.api_port
+        if not is_loopback_host(api_host):
+            self.logger.warning(
+                f"API 服务器监听非回环地址 ({api_host}:{api_port}) 且无内置鉴权；"
+                "请确保仅在受信任局域网内暴露或前置反向代理/防火墙限制访问。"
+            )
 
         # 在后台运行uvicorn
         config = uvicorn.Config(
@@ -707,12 +767,21 @@ async def main():
     parser = argparse.ArgumentParser(description="Mall Flow Async Pipeline")
     parser.add_argument("--backend", type=str, choices=["tensorrt", "rknn", "auto"], default=None, help="opt-in: tensorrt | rknn | auto")
     parser.add_argument("--board", type=str, default=None, help="boards/<name>.yaml")
+    parser.add_argument("--host", type=str, default=None, help="API bind host (default: API_HOST env or 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=None, help="API bind port (default: API_PORT env or 8000)")
+    parser.add_argument("--cameras-config", type=str, default=None, help="Path to cameras YAML (default: CAMERAS_CONFIG env or configs/cameras_enhanced.yaml)")
     args = parser.parse_args()
 
     setup_logging("INFO")
     logger = get_logger("main")
 
-    pipeline = AsyncPipeline(backend=args.backend, board=args.board)
+    pipeline = AsyncPipeline(
+        backend=args.backend,
+        board=args.board,
+        api_host=args.host,
+        api_port=args.port,
+        cameras_config=args.cameras_config,
+    )
 
     def signal_handler():
         logger.info("收到停止信号")
