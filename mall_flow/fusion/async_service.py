@@ -1,9 +1,11 @@
 """通用异步多摄像头轨迹融合服务"""
 
 import asyncio
+from collections import deque
+import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -46,6 +48,26 @@ class AsyncFusedTrack:
     last_camera_id: str = ""
     has_world_position: bool = False
     last_predicted: float = 0.0
+    trajectory: Deque[List[float]] = field(default_factory=lambda: deque(maxlen=60))
+
+
+def _append_trajectory_point(
+    trajectory: Deque[List[float]],
+    pos: Optional[List[float]],
+    min_step_m: float = 0.05,
+) -> None:
+    """Append a finite [x, y] world point to a bounded trajectory ring buffer with jitter suppression."""
+    if pos is None or len(pos) < 2:
+        return
+    x, y = float(pos[0]), float(pos[1])
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return
+    pt = [round(x, 3), round(y, 3)]
+    if trajectory:
+        lx, ly = trajectory[-1]
+        if math.hypot(pt[0] - lx, pt[1] - ly) < min_step_m:
+            return
+    trajectory.append(pt)
 
 
 @dataclass
@@ -569,6 +591,7 @@ class AsyncFusionCore:
             state = track.kf.x
             track.world_position = [float(state[0, 0]), float(state[1, 0])]
             track.velocity = [float(state[2, 0]), float(state[3, 0])]
+            _append_trajectory_point(track.trajectory, track.world_position)
 
         track.confidence = max(track.confidence * 0.7 + obs.confidence * 0.3, obs.confidence)
         track.last_seen = max(track.last_seen, obs.timestamp)
@@ -688,6 +711,8 @@ class AsyncFusionCore:
 
         norm_feat = _normalize_feature(obs.feature) if obs.confidence >= 0.45 else None
         gallery = [norm_feat] if norm_feat is not None else []
+        traj: Deque[List[float]] = deque(maxlen=60)
+        _append_trajectory_point(traj, init_pos)
 
         self.global_tracks[global_id] = AsyncFusedTrack(
             global_id=global_id,
@@ -704,6 +729,7 @@ class AsyncFusionCore:
             last_camera_id=obs.camera_id,
             has_world_position=has_world,
             last_predicted=obs.timestamp,
+            trajectory=traj,
         )
         return global_id
 

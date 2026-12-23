@@ -645,13 +645,17 @@
       lastSeen: now,
     });
     state.tracks.set(gid, track);
+    const hasLocalTrail = state.trails.has(gid);
+    let trail = hasLocalTrail ? state.trails.get(gid) : [];
+    if (!hasLocalTrail && Array.isArray(raw.trajectory) && raw.trajectory.length > 0) {
+      trail = raw.trajectory.map(normalizePos).filter(Boolean).slice(-state.trailLength);
+    }
     if (pos) {
-      const trail = state.trails.get(gid) || [];
       const last = trail[trail.length - 1];
       if (!last || Math.hypot(last.x - pos.x, last.y - pos.y) > 0.02) trail.push({ x: pos.x, y: pos.y });
       while (trail.length > state.trailLength) trail.shift();
-      state.trails.set(gid, trail);
     }
+    if (trail.length || hasLocalTrail) state.trails.set(gid, trail);
   }
 
   function removeTrack(gid) {
@@ -1030,24 +1034,28 @@
 
     if (state.toggles.trails) {
       const maxJumpM = 3.5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       state.trails.forEach((trail, gid) => {
         if (trail.length < 2) return;
         const isHovered = state.hoveredTrackId === gid;
-        ctx.strokeStyle = colorFor(gid);
-        ctx.lineWidth = isHovered ? 2.6 : 1.5;
-        ctx.globalAlpha = isHovered ? 0.92 : 0.42;
-        ctx.beginPath();
-        let prev = null;
-        trail.forEach((p, i) => {
-          const [px, py] = toCanvas(p.x, p.y);
-          if (i === 0 || (prev && Math.hypot(p.x - prev.x, p.y - prev.y) > maxJumpM)) {
-            ctx.moveTo(px, py);
-          } else {
-            ctx.lineTo(px, py);
-          }
-          prev = p;
-        });
-        ctx.stroke();
+        const color = colorFor(gid);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = isHovered ? 3.2 : 2.5;
+        const segCount = trail.length - 1;
+        for (let i = 0; i < segCount; i += 1) {
+          const p0 = trail[i];
+          const p1 = trail[i + 1];
+          if (Math.hypot(p1.x - p0.x, p1.y - p0.y) > maxJumpM) continue;
+          const frac = (i + 1) / segCount; // 0 -> oldest tail, 1 -> newest head
+          ctx.globalAlpha = isHovered ? 0.95 : (0.28 + 0.56 * frac);
+          const [x0, y0] = toCanvas(p0.x, p0.y);
+          const [x1, y1] = toCanvas(p1.x, p1.y);
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.stroke();
+        }
         ctx.globalAlpha = 1;
       });
     }
@@ -1296,7 +1304,9 @@
       state.trailLength = Number(range.value) || 60;
       state.trails.forEach((trail) => { while (trail.length > state.trailLength) trail.shift(); });
     });
-    $('clear-trails').addEventListener('click', () => state.trails.clear());
+    $('clear-trails').addEventListener('click', () => {
+      state.trails.forEach((_, gid) => state.trails.set(gid, []));
+    });
     const canvas = floorCanvas();
     if (canvas) {
       canvas.addEventListener('mousemove', (ev) => {

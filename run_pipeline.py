@@ -614,6 +614,7 @@ class AsyncPipeline:
                         "confidence": track.confidence,
                         "age": track.age,
                         "hit_streak": track.hit_streak,
+                        "trajectory": list(track.trajectory),
                     }
                     for track in fusion_result.global_tracks
                 ]
