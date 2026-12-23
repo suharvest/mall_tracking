@@ -63,7 +63,12 @@ def test_cameras_demo_template_loads_via_env_and_validates_sources(monkeypatch, 
 
     cm = ConfigManager(config_dir=str(REPO_ROOT / "configs"))
     cams = cm.get_cameras_config()
-    assert set(cams.keys()) == {"EntranceCam", "CorridorCam"}
+    assert set(cams.keys()) == {"EntranceCam", "CorridorCam", "PromenadeCam"}
+    clip3 = tmp_path / "promenade.mp4"
+    clip3.write_bytes(b"fake-mp4-3")
+    monkeypatch.setenv("DEMO_CAM3_URL", str(clip3))
+    cm.reload()
+    cams = cm.get_cameras_config()
     assert validate_camera_sources(cams) == []
 
     monkeypatch.setenv("DEMO_CAM2_URL", str(tmp_path / "missing.mp4"))

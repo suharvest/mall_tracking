@@ -1,0 +1,9 @@
+{
+  "camera_id": "EntranceCam",
+  "license": "MIT (synthetic planar mapping for neutral 30x16m demo floorplan)",
+  "homography_matrix": [
+    [0.0090625, 0.0, 1.0],
+    [0.0, 0.019444444444444445, 1.0],
+    [0.0, 0.0, 1.0]
+  ]
+}

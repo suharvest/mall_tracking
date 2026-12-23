@@ -1,8 +1,78 @@
 {
-  "schema_version": "1.0",
-  "description": "MallFlow model artifact manifest with explicit three-layer license metadata and SHA256 verification.",
-  "license_notice": "Code in this repository is MIT licensed, which does NOT override upstream model weight or training dataset licenses. Commercial deployments must verify every model entry has commercial_use=true or obtain the required upstream commercial license.",
+  "schema_version": "1.1",
+  "description": "MallFlow model artifact manifest with explicit three-layer license metadata, commercial redistribution gating, and pinned SHA256 checksums.",
+  "license_notice": "Repository code is MIT licensed, which does NOT override upstream model weight or training dataset licenses. Commercial deployments and CDN redistribution require commercial_use=true AND commercial_redistributable=true. For YOLOX-Tiny COCO weights, code and release 0.1.1rc0 are Apache-2.0 while COCO 2017 annotations are CC BY 4.0 and images remain subject to Flickr terms (images are not redistributed).",
   "models": [
+    {
+      "id": "yolox_tiny_coco_640_onnx",
+      "role": "detector",
+      "boards": ["jetson_orin_compliant", "jetson_orin"],
+      "target_path": "yolox_tiny_coco_640.onnx",
+      "artifact_file": "yolox_tiny_coco_640.onnx",
+      "build_output": "yolox_tiny_coco_640.engine",
+      "url": null,
+      "sha256": "6066fa79efe783a554a6f7e13792e0ee9246bc0c7b27d6eddad3f43bdd000a61",
+      "bytes": 20219702,
+      "code_license": "Apache-2.0 (Megvii-BaseDetection/YOLOX)",
+      "weights_license": "Apache-2.0 (Megvii-BaseDetection/YOLOX release 0.1.1rc0 yolox_tiny.pth; weight license disclosed separately from code license)",
+      "dataset_license": "COCO 2017 (annotations CC BY 4.0; images subject to Flickr terms; images not redistributed)",
+      "commercial_use": true,
+      "commercial_redistributable": true,
+      "status": "staged_local_pending_cdn_approval",
+      "notes": "Static 1x3x640x640 BGR 0-255 ONNX (opset 11, output [1,8400,85], decode_in_inference=false); auto-built to yolox_tiny_coco_640.engine FP16 by docker/entrypoint.sh on Jetson."
+    },
+    {
+      "id": "yolox_tiny_coco_640_rk3576",
+      "role": "detector",
+      "boards": ["rk3576_compliant", "rk3576"],
+      "target_path": "yolox_tiny_coco_640_rk3576.rknn",
+      "artifact_file": "yolox_tiny_coco_640_rk3576.rknn",
+      "url": null,
+      "sha256": "c036d763711b50438f773b01610346108c7a1c44b63a481b04e5a5be9cc8b4fe",
+      "bytes": 14599669,
+      "code_license": "Apache-2.0 (Megvii-BaseDetection/YOLOX)",
+      "weights_license": "Apache-2.0 (YOLOX release 0.1.1rc0) + RKNN-Toolkit2 2.3.2 FP16 export",
+      "dataset_license": "COCO 2017 (annotations CC BY 4.0; images subject to Flickr terms; images not redistributed)",
+      "commercial_use": true,
+      "commercial_redistributable": true,
+      "status": "staged_local_pending_cdn_approval",
+      "notes": "FP16 RK3576 RKNN compiled from yolox_tiny_coco_640.onnx (input BGR NHWC uint8, output [1,8400,85] float32)."
+    },
+    {
+      "id": "yolox_tiny_coco_640_rk3588",
+      "role": "detector",
+      "boards": ["rk3588_compliant", "rk3588"],
+      "target_path": "yolox_tiny_coco_640_rk3588.rknn",
+      "artifact_file": "yolox_tiny_coco_640_rk3588.rknn",
+      "url": null,
+      "sha256": "bfcffd60c75d49ca80a48c3d2f714f7e307796e69993cb420845ea1ff06b4fe6",
+      "bytes": 11892341,
+      "code_license": "Apache-2.0 (Megvii-BaseDetection/YOLOX)",
+      "weights_license": "Apache-2.0 (YOLOX release 0.1.1rc0) + RKNN-Toolkit2 2.3.2 FP16 export",
+      "dataset_license": "COCO 2017 (annotations CC BY 4.0; images subject to Flickr terms; images not redistributed)",
+      "commercial_use": true,
+      "commercial_redistributable": true,
+      "status": "staged_local_pending_cdn_approval",
+      "notes": "FP16 RK3588 RKNN compiled from yolox_tiny_coco_640.onnx (input BGR NHWC uint8, output [1,8400,85] float32)."
+    },
+    {
+      "id": "openvino_reid_retail_0287_onnx",
+      "role": "reid",
+      "boards": ["jetson_orin_openvino_eval"],
+      "target_path": "reid/person-reidentification-retail-0287.onnx",
+      "artifact_file": "reid/person-reidentification-retail-0287.onnx",
+      "build_output": "reid/person-reidentification-retail-0287.engine",
+      "url": "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/person-reidentification-retail-0287/person-reidentification-retail-0267.onnx",
+      "sha256": "ca531dc7b2f0efabc6d26b128dbf6a5e9c7b634339acdb36d11476f999f2c186",
+      "bytes": 3571437,
+      "code_license": "Apache-2.0 (openvinotoolkit/open_model_zoo)",
+      "weights_license": "Apache-2.0 (Intel OMZ; subject to Intel Global Human Rights Principles notice in README)",
+      "dataset_license": "Undisclosed ('mainly internal data'; exact provenance unrecovered per open_model_zoo issues #4045/#4059/#4066)",
+      "commercial_use": false,
+      "commercial_redistributable": false,
+      "status": "blocked_pending_legal_and_onnx_fix",
+      "notes": "Blocked from commercial CDN: Layer-3 training dataset provenance is undisclosed AND upstream opset-9 ONNX outputs NaN under ONNXRuntime CPU (OpenVINO IR conversion needed if owner approves Option B)."
+    },
     {
       "id": "yolo11n_pt",
       "role": "detector",
@@ -15,7 +85,8 @@
       "weights_license": "AGPL-3.0 (Ultralytics dual license; commercial use requires Ultralytics Enterprise license or AGPL-3.0 compliance)",
       "dataset_license": "COCO 2017 (annotations CC BY 4.0; images subject to Flickr terms)",
       "commercial_use": false,
-      "status": "upstream_agpl"
+      "commercial_redistributable": false,
+      "status": "upstream_agpl_blocked"
     },
     {
       "id": "yolov8n_onnx",
@@ -27,11 +98,11 @@
       "sha256": null,
       "bytes": null,
       "code_license": "AGPL-3.0",
-      "weights_license": "AGPL-3.0 (Ultralytics; commercial redistribution requires Enterprise license or replacing detector with Apache-2.0 YOLOX/RT-DETR)",
+      "weights_license": "AGPL-3.0 (Ultralytics; commercial redistribution prohibited without Ultralytics Enterprise license)",
       "dataset_license": "COCO 2017 (annotations CC BY 4.0; images subject to Flickr terms)",
       "commercial_use": false,
-      "status": "pending_published_artifact",
-      "notes": "Static 1x3x640x640 ONNX required by docker/entrypoint.sh to auto-build yolov8n.engine on Jetson."
+      "commercial_redistributable": false,
+      "status": "legacy_agpl_blocked"
     },
     {
       "id": "yolo11n_onnx",
@@ -46,8 +117,8 @@
       "weights_license": "AGPL-3.0 (Ultralytics)",
       "dataset_license": "COCO 2017 (annotations CC BY 4.0; images subject to Flickr terms)",
       "commercial_use": false,
-      "status": "pending_published_artifact",
-      "notes": "Static 1x3x640x640 ONNX required by docker/entrypoint.sh to auto-build yolo11n.engine on Jetson."
+      "commercial_redistributable": false,
+      "status": "legacy_agpl_blocked"
     },
     {
       "id": "osnet_x0_5_onnx",
@@ -59,11 +130,11 @@
       "sha256": null,
       "bytes": null,
       "code_license": "MIT (KaiyangZhou/deep-person-reid)",
-      "weights_license": "Non-commercial / research-only when trained on MSMT17 or Market-1501; commercial use requires training on commercially licensed Re-ID data",
-      "dataset_license": "MSMT17 (academic research only, non-commercial)",
+      "weights_license": "Non-commercial / research-only when trained on MSMT17 or Market-1501",
+      "dataset_license": "MSMT17 (Peking Univ., academic research only, non-commercial)",
       "commercial_use": false,
-      "status": "pending_published_artifact",
-      "notes": "Static 1x3x256x128 ONNX required by docker/entrypoint.sh to auto-build osnet_x0_5_256x128.engine on Jetson."
+      "commercial_redistributable": false,
+      "status": "legacy_nc_dataset_blocked"
     },
     {
       "id": "yolov8n_rk3576",
@@ -77,8 +148,8 @@
       "weights_license": "AGPL-3.0 (Ultralytics) + RKNN-Toolkit2 export",
       "dataset_license": "COCO 2017",
       "commercial_use": false,
-      "status": "pending_published_artifact",
-      "notes": "6-tensor raw DFL head RKNN model compiled for RK3576."
+      "commercial_redistributable": false,
+      "status": "legacy_agpl_blocked"
     },
     {
       "id": "osnet_x0_5_rk3576",
@@ -89,10 +160,11 @@
       "sha256": null,
       "bytes": null,
       "code_license": "MIT",
-      "weights_license": "Research-only if MSMT17-trained; replace with commercially licensed weights for production",
+      "weights_license": "Research-only (MSMT17-trained); blocked from commercial CDN",
       "dataset_license": "MSMT17 (academic research only)",
       "commercial_use": false,
-      "status": "pending_published_artifact"
+      "commercial_redistributable": false,
+      "status": "legacy_nc_dataset_blocked"
     },
     {
       "id": "yolov8n_rk3588",
@@ -106,8 +178,8 @@
       "weights_license": "AGPL-3.0 (Ultralytics) + RKNN-Toolkit2 export",
       "dataset_license": "COCO 2017",
       "commercial_use": false,
-      "status": "pending_published_artifact",
-      "notes": "6-tensor raw DFL head RKNN model compiled for RK3588."
+      "commercial_redistributable": false,
+      "status": "legacy_agpl_blocked"
     },
     {
       "id": "osnet_x0_5_rk3588",
@@ -118,10 +190,11 @@
       "sha256": null,
       "bytes": null,
       "code_license": "MIT",
-      "weights_license": "Research-only if MSMT17-trained; replace with commercially licensed weights for production",
+      "weights_license": "Research-only (MSMT17-trained); blocked from commercial CDN",
       "dataset_license": "MSMT17 (academic research only)",
       "commercial_use": false,
-      "status": "pending_published_artifact"
+      "commercial_redistributable": false,
+      "status": "legacy_nc_dataset_blocked"
     }
   ]
 }

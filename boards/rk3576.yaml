@@ -1,11 +1,15 @@
 backend: rknn
 device: npu
 detector_input_size: 640
+detector_format: auto
 detector_models:
+  default: models/yolox_tiny_coco_640_rk3576.rknn
+  yolox_tiny: models/yolox_tiny_coco_640_rk3576.rknn
   yolov8n: models/yolov8n_rk3576.rknn
   yolov8s: models/yolov8s_rk3576.rknn
   yolo11n: models/yolo11n_rk3576.rknn
-  default: models/yolo11n_rk3576.rknn
+reid_backend: model
 reid_model_path: models/reid/osnet_x0_5_rk3576.rknn
+reid_preprocess: rgb_uint8
 reid_input_size: [256, 128]
 reid_dim: 512

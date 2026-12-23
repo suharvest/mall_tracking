@@ -37,8 +37,10 @@ ENTRYPOINT ["/usr/local/bin/mallflow-entrypoint.sh"]
 # ---------------------------------------------------------------------- Jetson
 FROM core AS jetson
 ENV BOARD=jetson_orin \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     PYTHONPATH=/opt/mall_tracking:/usr/lib/python3.10/dist-packages \
-    LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:/host-arch-libs
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia:/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu:/host-arch-libs
 
 # -------------------------------------------------------------- Rockchip RKNN
 FROM core AS rknn
