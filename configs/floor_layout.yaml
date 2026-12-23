@@ -1,4 +1,9 @@
-# CITIC建筑楼层布局配置
+# CITIC建筑楼层布局配置（仅限非商用研究/归档用途 — Non-Commercial Research / Archive Only）
+# 衍生自 GTEC-UDC/citic-mtmc-dataset (CC BY-NC-SA 4.0)；本文件及 assets/citic_map_765x405_cps.png
+# （mall_flow/api/static/images/floor_plan.png）保留在仓库中仅供研究复现与历史基准对齐，
+# 不包含在商用方案的默认演示配置中。商用/演示部署请使用：
+#   FLOOR_LAYOUT_CONFIG=configs/floor_layout_demo.yaml
+#   CAMERAS_CONFIG=configs/cameras_demo.yaml
 floor:
   # 楼层实际尺寸（米）
   dimensions:

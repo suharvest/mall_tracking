@@ -1,0 +1,14 @@
+# Commercially compliant RK3588 board profile (YOLOX-Tiny + zero-weight MIT histogram Re-ID)
+backend: rknn
+device: npu
+reid_device: npu
+detector_input_size: 640
+detector_format: yolox
+detector_models:
+  default: models/yolox_tiny_coco_640_rk3588.rknn
+  yolox_tiny: models/yolox_tiny_coco_640_rk3588.rknn
+reid_backend: histogram
+reid_model_path: models/reid/person-reidentification-retail-0287_rk3588.rknn
+reid_preprocess: bgr_uint8
+reid_input_size: [256, 128]
+reid_dim: 256

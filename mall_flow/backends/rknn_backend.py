@@ -10,7 +10,9 @@ import numpy as np
 from .base import (
     DetectionBox,
     LetterboxInfo,
+    decode_yolox,
     finalize_detections,
+    letterbox_bgr,
     letterbox_rgb,
     sanitize_embedding,
 )
@@ -111,6 +113,21 @@ def decode_rknn_dfl(
     return finalize_detections(boxes_model, scores, info, nms_thresh=nms_thresh, class_id=0)
 
 
+def _restore_stdlib_log_levels() -> None:
+    """Restore standard logging level names after rknn-toolkit-lite2 overwrites them (INFO->I)."""
+    import logging
+
+    for lvl_name, lvl_val in (
+        ("CRITICAL", logging.CRITICAL),
+        ("ERROR", logging.ERROR),
+        ("WARNING", logging.WARNING),
+        ("INFO", logging.INFO),
+        ("DEBUG", logging.DEBUG),
+        ("NOTSET", logging.NOTSET),
+    ):
+        logging.addLevelName(lvl_val, lvl_name)
+
+
 def _init_rknn_runtime(model_path: str, core_mask=None):
     if not Path(model_path).is_file():
         raise FileNotFoundError(f"RKNN 模型不存在: {model_path}")
@@ -125,8 +142,10 @@ def _init_rknn_runtime(model_path: str, core_mask=None):
         ret = rknn.init_runtime(**kwargs)
         if ret != 0:
             raise RuntimeError(f"init_runtime({model_path}) 失败: {ret}")
+        _restore_stdlib_log_levels()
         return rknn
     except Exception:
+        _restore_stdlib_log_levels()
         try:
             rknn.release()
         except Exception:
@@ -135,7 +154,7 @@ def _init_rknn_runtime(model_path: str, core_mask=None):
 
 
 class RKNNPersonDetector:
-    """Rockchip RKNN 人员检测器"""
+    """Rockchip RKNN 人员检测器（兼容单张量 YOLOX 与 6 张量 YOLO raw DFL head）"""
 
     def __init__(
         self,
@@ -144,22 +163,36 @@ class RKNNPersonDetector:
         confidence: float = 0.35,
         iou_threshold: float = 0.45,
         core_mask=None,
+        detector_format: str = "auto",
     ):
         self.input_size = int(input_size)
         self.confidence = float(confidence)
         self.iou_threshold = float(iou_threshold)
+        fmt = (detector_format or "auto").strip().lower()
+        if fmt not in ("auto", "yolo_dfl", "yolox"):
+            raise ValueError(f"不支持的 RKNN detector_format={detector_format!r}（仅支持 auto|yolo_dfl|yolox）")
         self._closed = False
+        self.resolved_format = "yolo_dfl"
         self.rknn = _init_rknn_runtime(model_path, core_mask=core_mask)
         try:
             probe_out = self.rknn.inference(
                 inputs=[np.zeros((1, self.input_size, self.input_size, 3), dtype=np.uint8)]
             )
-            decode_rknn_dfl(
-                probe_out,
-                LetterboxInfo(self.input_size, self.input_size, self.input_size, self.input_size, 1.0, 0, 0),
-                conf_thresh=0.99,
-                nms_thresh=self.iou_threshold,
+            probe_info = LetterboxInfo(
+                self.input_size, self.input_size, self.input_size, self.input_size, 1.0, 0, 0
             )
+            use_yolox = fmt == "yolox" or (fmt == "auto" and probe_out and len(probe_out) == 1)
+            if use_yolox:
+                if not probe_out or len(probe_out) != 1:
+                    raise ValueError(f"RKNN YOLOX 期望 1 个输出张量，实际 {0 if not probe_out else len(probe_out)}")
+                out_arr = np.asarray(probe_out[0])
+                if out_arr.dtype != np.float32:
+                    raise ValueError(f"RKNN YOLOX 检测输出必须为反量化 float32，实际 dtype={out_arr.dtype}")
+                decode_yolox(out_arr, probe_info, conf_thresh=0.99, nms_thresh=self.iou_threshold, class_id=0)
+                self.resolved_format = "yolox"
+            else:
+                decode_rknn_dfl(probe_out, probe_info, conf_thresh=0.99, nms_thresh=self.iou_threshold)
+                self.resolved_format = "yolo_dfl"
         except Exception:
             self.close()
             raise
@@ -169,9 +202,19 @@ class RKNNPersonDetector:
     ) -> List[DetectionBox]:
         if self._closed:
             raise RuntimeError("RKNNPersonDetector 已关闭")
+        conf = self.confidence if conf_thresh is None else float(conf_thresh)
+        if self.resolved_format == "yolox":
+            padded_bgr, info = letterbox_bgr(
+                frame_bgr, self.input_size, self.input_size, pad_value=114, top_left=True
+            )
+            outputs = self.rknn.inference(inputs=[padded_bgr[None]])
+            out_arr = np.asarray(outputs[0])
+            if out_arr.dtype != np.float32:
+                raise ValueError(f"RKNN YOLOX 检测输出必须为反量化 float32，实际 dtype={out_arr.dtype}")
+            return decode_yolox(out_arr, info, conf_thresh=conf, nms_thresh=self.iou_threshold, class_id=0)
+
         padded_rgb, info = letterbox_rgb(frame_bgr, self.input_size, self.input_size)
         outputs = self.rknn.inference(inputs=[padded_rgb[None]])
-        conf = self.confidence if conf_thresh is None else float(conf_thresh)
         return decode_rknn_dfl(outputs, info, conf_thresh=conf, nms_thresh=self.iou_threshold)
 
     def close(self) -> None:
@@ -186,7 +229,7 @@ class RKNNPersonDetector:
 
 
 class RKNNReIDExtractor:
-    """Rockchip RKNN OSNet 特征提取器（输入 RGB NHWC uint8，模型内含均值方差量化参数）"""
+    """Rockchip RKNN Re-ID 特征提取器（输入 NHWC uint8，支持 rgb_uint8 / bgr_uint8）"""
 
     def __init__(
         self,
@@ -194,9 +237,14 @@ class RKNNReIDExtractor:
         input_hw: Tuple[int, int] = (256, 128),
         expected_dim: int = 512,
         core_mask=None,
+        preprocess_mode: str = "rgb_uint8",
     ):
         self.input_hw = (int(input_hw[0]), int(input_hw[1]))
         self.expected_dim = int(expected_dim)
+        mode = (preprocess_mode or "rgb_uint8").strip().lower()
+        if mode not in ("rgb_uint8", "bgr_uint8"):
+            raise ValueError(f"不支持的 RKNN Re-ID preprocess_mode={preprocess_mode!r}")
+        self.preprocess_mode = mode
         self._closed = False
         self.rknn = _init_rknn_runtime(model_path, core_mask=core_mask)
         try:
@@ -223,8 +271,11 @@ class RKNNReIDExtractor:
             return None
         h, w = self.input_hw
         resized = cv2.resize(crop_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
-        rgb = np.ascontiguousarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)[None], dtype=np.uint8)
-        outputs = self.rknn.inference(inputs=[rgb])
+        if self.preprocess_mode == "bgr_uint8":
+            inp = np.ascontiguousarray(resized[None], dtype=np.uint8)
+        else:
+            inp = np.ascontiguousarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)[None], dtype=np.uint8)
+        outputs = self.rknn.inference(inputs=[inp])
         out_arr = self._validate_reid_outputs(outputs)
         return sanitize_embedding(out_arr, expected_dim=self.expected_dim)
 

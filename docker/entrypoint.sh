@@ -2,20 +2,26 @@
 set -euo pipefail
 
 # On Jetson TensorRT, auto-build missing .engine files from matching .onnx on first boot
-if [ "${INFERENCE_BACKEND:-}" = "tensorrt" ] || [ "${BOARD:-}" = "jetson_orin" ]; then
+if [ "${INFERENCE_BACKEND:-}" = "tensorrt" ] || [[ "${BOARD:-}" == jetson* ]]; then
   TRTEXEC="${TRTEXEC_BIN:-/usr/src/tensorrt/bin/trtexec}"
   if [ -x "$TRTEXEC" ]; then
     for pair in \
+      "/opt/mall_tracking/models/yolox_tiny_coco_640.onnx|/opt/mall_tracking/models/yolox_tiny_coco_640.engine" \
+      "/opt/mall_tracking/models/yolox_s_coco_640.onnx|/opt/mall_tracking/models/yolox_s_coco_640.engine" \
       "/opt/mall_tracking/models/yolov8n.onnx|/opt/mall_tracking/models/yolov8n.engine" \
       "/opt/mall_tracking/models/yolov8s.onnx|/opt/mall_tracking/models/yolov8s.engine" \
       "/opt/mall_tracking/models/yolo11n.onnx|/opt/mall_tracking/models/yolo11n.engine" \
+      "/opt/mall_tracking/models/reid/person-reidentification-retail-0287.onnx|/opt/mall_tracking/models/reid/person-reidentification-retail-0287.engine" \
       "/opt/mall_tracking/models/reid/osnet_x0_5.onnx|/opt/mall_tracking/models/reid/osnet_x0_5_256x128.engine"
     do
       IFS='|' read -r onnx_p eng_p <<< "$pair"
       if [ ! -f "$eng_p" ] && [ -f "$onnx_p" ]; then
         tmp_eng="$(mktemp "${eng_p}.tmp.XXXXXX")"
         echo "[entrypoint] Building TensorRT FP16 engine: $eng_p"
-        if "$TRTEXEC" --onnx="$onnx_p" --saveEngine="$tmp_eng" --fp16; then
+        if "$TRTEXEC" --onnx="$onnx_p" --saveEngine="$tmp_eng" --fp16 \
+          --memPoolSize="workspace:${TRT_WORKSPACE_MB:-512}" \
+          --builderOptimizationLevel="${TRT_OPT_LEVEL:-2}" \
+          --skipInference; then
           mv -f "$tmp_eng" "$eng_p"
         else
           echo "[entrypoint] WARNING: failed to build $eng_p from $onnx_p" >&2

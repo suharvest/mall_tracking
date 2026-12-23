@@ -4,6 +4,7 @@ data/
 *.jpg
 *.jpeg
 *.png
+!mall_flow/api/static/images/demo_floor_plan.png
 *.mp4
 
 # Python bytecode

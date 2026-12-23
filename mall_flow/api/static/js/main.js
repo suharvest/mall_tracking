@@ -1213,11 +1213,26 @@
 
 
   // ---------------------------------------------------------------- boot
+  function loadMapImage(url) {
+    if (typeof url !== 'string' || !url.startsWith('/static/images/')) return;
+    if (state.mapImageUrl === url) return;
+    state.mapImageUrl = url;
+    const img = new Image();
+    img.onload = () => {
+      if (state.mapImageUrl === url) state.mapImage = img;
+    };
+    img.src = url;
+  }
+
   function applyLayout(raw) {
     state.layout = normalizeLayout(raw);
     const canvas = floorCanvas();
     canvas.width = state.layout.canvas.width;
     canvas.height = state.layout.canvas.height;
+    const mapUrl = raw && raw.map_image && typeof raw.map_image.url === 'string'
+      ? raw.map_image.url
+      : null;
+    if (mapUrl) loadMapImage(mapUrl);
     renderLegend();
   }
 
@@ -1266,9 +1281,7 @@
     bindControls();
     renderHeaderBadges();
     applyLayout(null); // default floor geometry so the map renders before config arrives
-    const img = new Image();
-    img.onload = () => { state.mapImage = img; };
-    img.src = CFG.mapImage;
+    loadMapImage(CFG.mapImage);
     await loadConfig();
 
     pollLoop(CFG.detectionPollMs, pollDetections);

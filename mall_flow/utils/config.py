@@ -125,11 +125,19 @@ def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
 class ConfigManager:
     """配置管理器"""
     
-    def __init__(self, config_dir: str = "configs", cameras_config_path: Optional[str] = None):
+    def __init__(
+        self,
+        config_dir: str = "configs",
+        cameras_config_path: Optional[str] = None,
+        floor_layout_config_path: Optional[str] = None,
+    ):
         self.config_dir = Path(config_dir)
         self.logger = get_logger("config")
         self._cameras_config_override: Optional[Path] = (
             Path(cameras_config_path) if cameras_config_path else None
+        )
+        self._floor_layout_config_override: Optional[Path] = (
+            Path(floor_layout_config_path) if floor_layout_config_path else None
         )
         self._env_config: Optional[Dict[str, Any]] = None
         self._camera_config: Optional[Dict[str, Any]] = None
@@ -142,6 +150,11 @@ class ConfigManager:
         self._camera_config = None
         self._fusion_config = None
 
+    def set_floor_layout_config_path(self, path: Optional[str]) -> None:
+        """Override floor layout YAML path and clear cached floor layout."""
+        self._floor_layout_config_override = Path(path) if path else None
+        self._floor_layout_config = None
+
     def _resolve_cameras_config_path(self) -> Path:
         if self._cameras_config_override is not None:
             return self._cameras_config_override
@@ -149,6 +162,14 @@ class ConfigManager:
         if env_path:
             return Path(env_path)
         return self.config_dir / "cameras_enhanced.yaml"
+
+    def _resolve_floor_layout_config_path(self) -> Path:
+        if self._floor_layout_config_override is not None:
+            return self._floor_layout_config_override
+        env_path = (os.getenv("FLOOR_LAYOUT_CONFIG") or "").strip()
+        if env_path:
+            return Path(env_path)
+        return self.config_dir / "floor_layout.yaml"
     
     @property
     def env_config(self) -> Dict[str, Any]:
@@ -175,7 +196,7 @@ class ConfigManager:
     def floor_layout_config(self) -> Dict[str, Any]:
         """获取楼层布局配置"""
         if self._floor_layout_config is None:
-            layout_path = self.config_dir / "floor_layout.yaml"
+            layout_path = self._resolve_floor_layout_config_path()
             if layout_path.exists():
                 self._floor_layout_config = load_config(str(layout_path))
             else:

@@ -13,7 +13,10 @@ from . import cuda_rt
 from .base import (
     DetectionBox,
     LetterboxInfo,
+    decode_yolox,
+    expected_yolox_anchors,
     finalize_detections,
+    letterbox_bgr,
     letterbox_rgb,
     sanitize_embedding,
 )
@@ -212,8 +215,47 @@ def _validate_trt_yolo_out(out_shape: Tuple[int, ...]) -> None:
     _resolve_trt_yolo_axes(out_shape)
 
 
+def _resolve_trt_detector_format(
+    out_shape: Tuple[int, ...],
+    input_size: int,
+    detector_format: str = "auto",
+) -> str:
+    """根据配置与输出张量形状解析 TensorRT 检测器格式（yolo vs yolox），未知形状 fail-closed"""
+    fmt = (detector_format or "auto").strip().lower()
+    if fmt not in ("auto", "yolo", "yolox"):
+        raise ValueError(f"不支持的 detector_format={detector_format!r}（仅支持 auto|yolo|yolox）")
+
+    yolox_n = expected_yolox_anchors(input_size, input_size)
+    is_yolo = out_shape in ((1, 84, 8400), (1, 8400, 84)) and input_size == 640
+    is_yolox = (
+        len(out_shape) == 3
+        and out_shape[0] == 1
+        and out_shape[1] == yolox_n
+        and out_shape[2] >= 6
+        and out_shape != (1, 8400, 84)
+    )
+
+    if fmt == "yolo":
+        _resolve_trt_yolo_axes(out_shape)
+        return "yolo"
+    if fmt == "yolox":
+        if not (len(out_shape) == 3 and out_shape[0] == 1 and out_shape[1] == yolox_n and out_shape[2] >= 6):
+            raise ValueError(
+                f"非预期的 TRT YOLOX 输出维度: 实际 {out_shape}, 期望 (1, {yolox_n}, >=6)"
+            )
+        return "yolox"
+
+    if is_yolox:
+        return "yolox"
+    if is_yolo:
+        return "yolo"
+    raise ValueError(
+        f"非预期的 TRT 检测输出维度: {out_shape}（支持 YOLO [1,84,8400]/[1,8400,84] 或 YOLOX [1,{yolox_n},85]）"
+    )
+
+
 class TRTPersonDetector:
-    """Jetson TensorRT 人员检测器"""
+    """Jetson TensorRT 人员检测器（兼容 YOLOX Apache-2.0 与历史 YOLO raw head）"""
 
     def __init__(
         self,
@@ -221,23 +263,41 @@ class TRTPersonDetector:
         input_size: int = 640,
         confidence: float = 0.35,
         iou_threshold: float = 0.45,
+        detector_format: str = "auto",
     ):
         self.input_size = int(input_size)
         self.confidence = float(confidence)
         self.iou_threshold = float(iou_threshold)
+        self.resolved_format = "yolo"
+
+        def _validate_out(out_shape: Tuple[int, ...]) -> None:
+            self.resolved_format = _resolve_trt_detector_format(
+                out_shape, self.input_size, detector_format=detector_format
+            )
+
         self.runner = _TRTEngineRunner(
             engine_path,
             expected_in_shape=(1, 3, self.input_size, self.input_size),
-            output_validator=_validate_trt_yolo_out,
+            output_validator=_validate_out,
         )
 
     def detect(
         self, frame_bgr: np.ndarray, conf_thresh: Optional[float] = None
     ) -> List[DetectionBox]:
+        conf = self.confidence if conf_thresh is None else float(conf_thresh)
+        if self.resolved_format == "yolox":
+            padded_bgr, info = letterbox_bgr(
+                frame_bgr, self.input_size, self.input_size, pad_value=114, top_left=True
+            )
+            chw = padded_bgr.transpose(2, 0, 1).astype(np.float32)
+            out = self.runner.infer(chw[None])
+            return decode_yolox(
+                out, info, conf_thresh=conf, nms_thresh=self.iou_threshold, class_id=PERSON_CLASS
+            )
+
         padded_rgb, info = letterbox_rgb(frame_bgr, self.input_size, self.input_size)
         chw = padded_rgb.transpose(2, 0, 1).astype(np.float32) / 255.0
         out = self.runner.infer(chw[None])
-        conf = self.confidence if conf_thresh is None else float(conf_thresh)
         return decode_trt_yolo(out, info, conf_thresh=conf, nms_thresh=self.iou_threshold)
 
     def close(self) -> None:
@@ -245,11 +305,21 @@ class TRTPersonDetector:
 
 
 class TRTReIDExtractor:
-    """Jetson TensorRT OSNet 特征提取器"""
+    """Jetson TensorRT Re-ID 特征提取器（支持 imagenet_rgb 与 OpenVINO bgr_raw 两种预处理）"""
 
-    def __init__(self, engine_path: str, input_hw: Tuple[int, int] = (256, 128), expected_dim: int = 512):
+    def __init__(
+        self,
+        engine_path: str,
+        input_hw: Tuple[int, int] = (256, 128),
+        expected_dim: int = 512,
+        preprocess_mode: str = "imagenet_rgb",
+    ):
         self.input_hw = (int(input_hw[0]), int(input_hw[1]))
         self.expected_dim = int(expected_dim)
+        mode = (preprocess_mode or "imagenet_rgb").strip().lower()
+        if mode not in ("imagenet_rgb", "bgr_raw"):
+            raise ValueError(f"不支持的 TRT Re-ID preprocess_mode={preprocess_mode!r}")
+        self.preprocess_mode = mode
 
         def _validate_reid_out(out_shape: Tuple[int, ...]) -> None:
             if out_shape != (1, self.expected_dim):
@@ -266,9 +336,12 @@ class TRTReIDExtractor:
             return None
         h, w = self.input_hw
         resized = cv2.resize(crop_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
-        normed = (rgb[None] - _IMAGENET_MEAN) / _IMAGENET_STD
-        out = self.runner.infer(normed)
+        if self.preprocess_mode == "bgr_raw":
+            inp = resized.transpose(2, 0, 1).astype(np.float32)[None]
+        else:
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
+            inp = (rgb[None] - _IMAGENET_MEAN) / _IMAGENET_STD
+        out = self.runner.infer(inp)
         return sanitize_embedding(out, expected_dim=self.expected_dim)
 
     def extract_batch(self, crops_bgr: List[Optional[np.ndarray]]) -> List[Optional[np.ndarray]]:

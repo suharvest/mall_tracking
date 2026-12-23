@@ -1,0 +1,59 @@
+# Clean MIT-licensed schematic demo floor layout (zero CITIC derivation)
+# Use with: FLOOR_LAYOUT_CONFIG=configs/floor_layout_demo.yaml CAMERAS_CONFIG=configs/cameras_demo.yaml
+floor:
+  dimensions:
+    width: 30.0
+    height: 16.0
+
+  map_image:
+    file: "mall_flow/api/static/images/demo_floor_plan.png"
+    url: "/static/images/demo_floor_plan.png"
+    width: 750
+    height: 400
+    pix_per_meter: 25
+    origin: [0, 0]
+
+  zones:
+    entrance_atrium:
+      name: "Entrance Atrium"
+      rect: [[0.5, 0.5], [11.8, 15.5]]
+      type: "hall"
+      doors: [[0.5, 8.0], [11.8, 8.0]]
+
+    central_corridor:
+      name: "Central Corridor"
+      rect: [[11.8, 3.4], [20.8, 12.6]]
+      type: "corridor"
+      doors: [[11.8, 8.0], [20.8, 8.0]]
+
+    east_promenade:
+      name: "East Promenade"
+      rect: [[20.8, 0.5], [29.5, 15.5]]
+      type: "hall"
+      doors: [[20.8, 8.0]]
+
+    retail_bay_north:
+      name: "Retail Bay North"
+      rect: [[11.8, 0.5], [20.8, 3.4]]
+      type: "room"
+      doors: []
+
+    retail_bay_south:
+      name: "Retail Bay South"
+      rect: [[11.8, 12.6], [20.8, 15.5]]
+      type: "room"
+      doors: []
+
+  entrances:
+    main_entrance:
+      position: [0.5, 8.0]
+      type: "bidirectional"
+
+  overlap_regions:
+    atrium_corridor_overlap:
+      cameras: ["EntranceCam", "CorridorCam"]
+      area: [[10.6, 3.6], [12.6, 12.4]]
+
+    corridor_promenade_overlap:
+      cameras: ["CorridorCam", "PromenadeCam"]
+      area: [[20.4, 3.6], [22.0, 12.4]]

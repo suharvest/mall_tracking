@@ -8,14 +8,25 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from .base import DetectionBox, DetectorBackend, ReIDBackend, sanitize_embedding
+from .base import (
+    DetectionBox,
+    DetectorBackend,
+    HistogramReIDExtractor,
+    ReIDBackend,
+    decode_yolox,
+    letterbox_bgr,
+    sanitize_embedding,
+)
 
 __all__ = [
     "BackendBundle",
     "DetectionBox",
     "DetectorBackend",
+    "HistogramReIDExtractor",
     "ReIDBackend",
     "create_backend_bundle",
+    "decode_yolox",
+    "letterbox_bgr",
     "load_board_config",
     "resolve_backend_name",
     "sanitize_embedding",
@@ -107,8 +118,14 @@ def _build_single_backend(
     reid_extractor: Optional[ReIDBackend] = None
     det_models = board_config.get("detector_models", {})
     input_size = int(board_config.get("detector_input_size", 640))
+    det_format = str(board_config.get("detector_format", "auto"))
     reid_hw = tuple(board_config.get("reid_input_size", [256, 128]))
     reid_dim = int(board_config.get("reid_dim", 512))
+    reid_backend = (
+        (os.getenv("REID_BACKEND") or "").strip().lower()
+        or str(board_config.get("reid_backend", "model")).strip().lower()
+    )
+    reid_preprocess = str(board_config.get("reid_preprocess", "")).strip().lower() or None
 
     try:
         if name == "pytorch":
@@ -127,19 +144,22 @@ def _build_single_backend(
                     iou_threshold=iou_threshold,
                     target_classes=[0],
                 )
-            reid_path = _resolve_path(
-                board_config.get("reid_model_path", "models/reid/osnet_x0_5_msmt17_combineall_256x128.pth")
-            )
-            reid_extractor = PyTorchReIDExtractor(
-                model_name="osnet_x0_5",
-                model_path=reid_path,
-                device=reid_device,
-                expected_dim=reid_dim,
-            )
+            if reid_backend == "histogram":
+                reid_extractor = HistogramReIDExtractor(expected_dim=reid_dim)
+            else:
+                reid_path = _resolve_path(
+                    board_config.get("reid_model_path", "models/reid/osnet_x0_5_msmt17_combineall_256x128.pth")
+                )
+                reid_extractor = PyTorchReIDExtractor(
+                    model_name="osnet_x0_5",
+                    model_path=reid_path,
+                    device=reid_device,
+                    expected_dim=reid_dim,
+                )
         elif name == "tensorrt":
             from .tensorrt_backend import TRTPersonDetector, TRTReIDExtractor
 
-            default_engine = det_models.get("default", "models/yolo11n.engine")
+            default_engine = det_models.get("default", "models/yolox_tiny_coco_640.engine")
             for cam_id, cfg in camera_configs.items():
                 mkey = cfg.get("model_key", "yolov8n")
                 mpath = _resolve_path(det_models.get(mkey, default_engine))
@@ -148,13 +168,22 @@ def _build_single_backend(
                     input_size=input_size,
                     confidence=confidence,
                     iou_threshold=iou_threshold,
+                    detector_format=det_format,
                 )
-            reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/osnet_x0_5.engine"))
-            reid_extractor = TRTReIDExtractor(engine_path=reid_path, input_hw=reid_hw, expected_dim=reid_dim)
+            if reid_backend == "histogram":
+                reid_extractor = HistogramReIDExtractor(expected_dim=reid_dim)
+            else:
+                reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/osnet_x0_5.engine"))
+                reid_extractor = TRTReIDExtractor(
+                    engine_path=reid_path,
+                    input_hw=reid_hw,
+                    expected_dim=reid_dim,
+                    preprocess_mode=reid_preprocess or "imagenet_rgb",
+                )
         elif name == "rknn":
             from .rknn_backend import RKNNPersonDetector, RKNNReIDExtractor
 
-            default_rknn = det_models.get("default", "models/yolo11n.rknn")
+            default_rknn = det_models.get("default", "models/yolox_tiny_coco_640_rk3588.rknn")
             for cam_id, cfg in camera_configs.items():
                 mkey = cfg.get("model_key", "yolov8n")
                 mpath = _resolve_path(det_models.get(mkey, default_rknn))
@@ -163,9 +192,18 @@ def _build_single_backend(
                     input_size=input_size,
                     confidence=confidence,
                     iou_threshold=iou_threshold,
+                    detector_format=det_format,
                 )
-            reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/osnet_x0_5.rknn"))
-            reid_extractor = RKNNReIDExtractor(model_path=reid_path, input_hw=reid_hw, expected_dim=reid_dim)
+            if reid_backend == "histogram":
+                reid_extractor = HistogramReIDExtractor(expected_dim=reid_dim)
+            else:
+                reid_path = _resolve_path(board_config.get("reid_model_path", "models/reid/osnet_x0_5.rknn"))
+                reid_extractor = RKNNReIDExtractor(
+                    model_path=reid_path,
+                    input_hw=reid_hw,
+                    expected_dim=reid_dim,
+                    preprocess_mode=reid_preprocess or "rgb_uint8",
+                )
         else:
             raise ValueError(f"未知的推理后端: {name}")
 

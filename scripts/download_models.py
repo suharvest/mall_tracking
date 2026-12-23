@@ -113,31 +113,52 @@ def verify_entry(entry: Dict[str, Any], models_dir: Path) -> Tuple[bool, str]:
     return True, f"{model_id}: OK ({dest})"
 
 
+def is_entry_commercial_allowed(entry: Dict[str, Any]) -> bool:
+    """Return True only when both commercial_use and commercial_redistributable allow commercial distribution."""
+    if entry.get("commercial_use") is not True:
+        return False
+    if "commercial_redistributable" in entry and entry.get("commercial_redistributable") is not True:
+        return False
+    return True
+
+
+def _resolve_download_url(entry: Dict[str, Any], base_url: Optional[str] = None) -> Optional[str]:
+    if base_url:
+        base = base_url.rstrip("/")
+        rel = entry.get("artifact_file") or entry.get("target_path")
+        if isinstance(rel, str) and rel.strip():
+            return f"{base}/{rel.lstrip('/')}"
+    url = entry.get("url")
+    return url if isinstance(url, str) else None
+
+
 def download_entry(
     entry: Dict[str, Any],
     models_dir: Path,
     *,
     accept_noncommercial: bool = False,
+    base_url: Optional[str] = None,
     timeout: float = 120.0,
 ) -> Tuple[bool, str]:
     """Atomically download and SHA256-verify a model entry."""
     model_id = str(entry.get("id") or "<unknown>")
-    commercial_ok = entry.get("commercial_use") is True
+    commercial_ok = is_entry_commercial_allowed(entry)
     if not commercial_ok and not accept_noncommercial:
         return False, (
             f"{model_id}: blocked by license gate (commercial_use={entry.get('commercial_use')}, "
+            f"commercial_redistributable={entry.get('commercial_redistributable')}, "
             f"weights_license={entry.get('weights_license')!r}, "
             f"dataset_license={entry.get('dataset_license')!r}). "
             "Pass --accept-noncommercial-licenses only for non-commercial evaluation or if you hold a commercial license."
         )
 
-    url = entry.get("url")
+    url = _resolve_download_url(entry, base_url=base_url)
     expected_sha = entry.get("sha256")
     expected_bytes = entry.get("bytes")
     if not isinstance(url, str) or not url.startswith(_ALLOWED_URL_SCHEMES):
         return False, (
             f"{model_id}: no downloadable URL configured in manifest "
-            f"(status={entry.get('status')!r}); provide a hosted commercial manifest via --manifest."
+            f"(status={entry.get('status')!r}); provide a hosted commercial manifest via --manifest or --base-url."
         )
     if not isinstance(expected_sha, str) or not _SHA256_RE.match(expected_sha):
         return False, f"{model_id}: refusing to download without a pinned 64-hex sha256 in manifest"
@@ -185,7 +206,7 @@ def download_entry(
 
 def format_listing(entries: List[Dict[str, Any]]) -> str:
     lines = [
-        "ID | Boards | Target | Commercial | Status | Weights License | Dataset License | SHA256"
+        "ID | Boards | Target | Commercial | Redistributable | Status | Weights License | Dataset License | SHA256"
     ]
     for e in entries:
         boards = ",".join(e.get("boards") or [])
@@ -194,8 +215,8 @@ def format_listing(entries: List[Dict[str, Any]]) -> str:
             sha = sha[:12] + "..."
         lines.append(
             f"{e.get('id')} | {boards} | {e.get('target_path')} | "
-            f"{e.get('commercial_use')} | {e.get('status')} | "
-            f"{e.get('weights_license')} | {e.get('dataset_license')} | {sha}"
+            f"{e.get('commercial_use')} | {e.get('commercial_redistributable', e.get('commercial_use'))} | "
+            f"{e.get('status')} | {e.get('weights_license')} | {e.get('dataset_license')} | {sha}"
         )
     return "\n".join(lines)
 
@@ -206,8 +227,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
-    parser.add_argument("--board", type=str, default=None, help="Filter by board (e.g. jetson_orin, rk3576, rk3588, pytorch_cpu)")
+    parser.add_argument("--board", type=str, default=None, help="Filter by board (e.g. jetson_orin_compliant, rk3576_compliant, rk3588_compliant)")
     parser.add_argument("--model-id", action="append", default=[], help="Filter by specific model id (repeatable)")
+    parser.add_argument("--base-url", type=str, default=None, help="Override base HTTP(S) URL for artifact staging/mirror testing (SHA256 still enforced)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="Print manifest entries and license status")
     mode.add_argument("--verify", action="store_true", help="Verify local model files match pinned SHA256s")
@@ -238,6 +260,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 entry,
                 args.models_dir,
                 accept_noncommercial=args.accept_noncommercial_licenses,
+                base_url=args.base_url,
             )
         stream = sys.stdout if ok else sys.stderr
         print(msg, file=stream)
