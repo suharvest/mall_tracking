@@ -193,7 +193,7 @@ fusion:
   max_position_error: 1.0      # 最大位置误差（米）
   max_speed: 2.5               # 最大步行速度 m/s
   max_acceleration: 3.0        # 最大加速度 m/s²
-  reid_threshold: 0.7          # Re-ID匹配阈值
+  # reid_threshold: 默认留空以按 Re-ID 后端选择校准值（0287=0.25, histogram=0.90, osnet=0.65）；显式设置即生效
   spatial_weight: 0.6          # 空间关联权重
   appearance_weight: 0.4       # 外观关联权重
   

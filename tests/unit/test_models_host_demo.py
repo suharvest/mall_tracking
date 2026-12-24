@@ -11,8 +11,15 @@ from pathlib import Path
 
 import pytest
 
-from mall_flow.utils.config import ConfigManager, expand_env_vars, validate_camera_sources
-from run_pipeline import is_loopback_host, resolve_api_bind
+from mall_flow.utils.config import (
+    ConfigManager,
+    DEFAULT_REID_THRESHOLDS_BY_BACKEND,
+    expand_env_vars,
+    get_env_config,
+    resolve_fusion_feature_threshold,
+    validate_camera_sources,
+)
+from run_pipeline import AsyncPipeline, is_loopback_host, resolve_api_bind
 from scripts import download_models as dm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -184,3 +191,81 @@ def test_download_models_license_gate_atomic_sha256_and_verify(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_env_config_canonical_lowercase_keys_and_pipeline_yolo_confidence(monkeypatch, tmp_path):
+    """Regression: run_pipeline.initialize_backends must honor YOLO_CONFIDENCE/YOLO_IOU_THRESHOLD via lowercase env_config keys."""
+    import mall_flow.backends as backends_mod
+    import mall_flow.utils.config as cfg_mod
+
+    env_file = tmp_path / "empty.env"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("YOLO_CONFIDENCE", "0.62")
+    monkeypatch.setenv("YOLO_IOU_THRESHOLD", "0.42")
+    monkeypatch.setenv("REMOTE_TORCH_DEVICE", "cuda")
+    monkeypatch.setenv("REID_DEVICE", "cuda:0")
+    monkeypatch.setenv("REID_BATCH_SIZE", "16")
+
+    cfg = get_env_config(str(env_file))
+    assert cfg["yolo_confidence"] == pytest.approx(0.62)
+    assert cfg["yolo_iou_threshold"] == pytest.approx(0.42)
+    assert cfg["torch_device"] == "cuda"
+    assert cfg["reid_device"] == "cuda:0"
+    assert cfg["reid_batch_size"] == 16
+
+    captured = {}
+
+    class FakeBundle:
+        backend_name = "tensorrt"
+        detectors = {}
+        reid_extractor = None
+
+        def close(self):
+            pass
+
+    def fake_create_bundle(camera_configs, backend=None, board=None, confidence=0.35, iou_threshold=0.5, **kw):
+        captured["confidence"] = confidence
+        captured["iou_threshold"] = iou_threshold
+        return FakeBundle()
+
+    monkeypatch.setattr(backends_mod, "create_backend_bundle", fake_create_bundle)
+    monkeypatch.setattr(cfg_mod.config_manager, "_env_config", cfg)
+    pipe = AsyncPipeline(backend="tensorrt", board="jetson_orin_compliant")
+    pipe.initialize_backends()
+    assert captured["confidence"] == pytest.approx(0.62)
+    assert captured["iou_threshold"] == pytest.approx(0.42)
+    for trk in pipe.optin_trackers.values():
+        assert trk.track_high_thresh >= 0.62
+        assert trk.new_track_thresh >= 0.62
+
+
+def test_resolve_fusion_feature_threshold_per_backend_and_explicit_overrides():
+    """Verify calibrated per-backend defaults never override explicit YAML or FUSION_FEATURE_THRESHOLD env."""
+    assert DEFAULT_REID_THRESHOLDS_BY_BACKEND["model"] == pytest.approx(0.25)
+    assert DEFAULT_REID_THRESHOLDS_BY_BACKEND["histogram"] == pytest.approx(0.90)
+
+    # 1. Per-backend defaults when neither env nor YAML specifies threshold
+    assert resolve_fusion_feature_threshold(reid_backend="model", fusion_cfg={}, env={}) == pytest.approx(0.25)
+    assert resolve_fusion_feature_threshold(reid_backend="onnx", fusion_cfg={}, env={}) == pytest.approx(0.25)
+    assert resolve_fusion_feature_threshold(reid_backend="histogram", fusion_cfg={}, env={}) == pytest.approx(0.90)
+    assert resolve_fusion_feature_threshold(reid_backend="osnet", fusion_cfg={}, env={}) == pytest.approx(0.65)
+    assert resolve_fusion_feature_threshold(reid_backend=None, fusion_cfg={}, env={"REID_BACKEND": "histogram"}) == pytest.approx(0.90)
+
+    # 2. Explicit YAML fusion.reid_threshold overrides backend default
+    assert resolve_fusion_feature_threshold(
+        reid_backend="model",
+        fusion_cfg={"reid_threshold": 0.48},
+        env={},
+    ) == pytest.approx(0.48)
+    assert resolve_fusion_feature_threshold(
+        reid_backend="histogram",
+        fusion_cfg={"reid_threshold": 0.77},
+        env={},
+    ) == pytest.approx(0.77)
+
+    # 3. Explicit FUSION_FEATURE_THRESHOLD env overrides both YAML and backend default
+    assert resolve_fusion_feature_threshold(
+        reid_backend="model",
+        fusion_cfg={"reid_threshold": 0.48},
+        env={"FUSION_FEATURE_THRESHOLD": "0.33"},
+    ) == pytest.approx(0.33)

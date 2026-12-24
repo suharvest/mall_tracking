@@ -1,0 +1,31 @@
+{
+  "camera_id": "PromenadeCam",
+  "license": "MIT (exact projective crop homography derived from CC0 DiagonalCrosswalkYongeDundas.webm onto neutral 30x16m demo floorplan)",
+  "crop_rect_1920x1080": [
+    960,
+    540,
+    960,
+    540
+  ],
+  "output_size": [
+    1280,
+    720
+  ],
+  "homography_matrix": [
+    [
+      0.012360668789808916,
+      0.0035828025477707003,
+      14.999999999999996
+    ],
+    [
+      4.768441323972816e-19,
+      0.01695859872611465,
+      2.0878980891719756
+    ],
+    [
+      3.9085584622728004e-20,
+      0.00023885350318471332,
+      1.0
+    ]
+  ]
+}

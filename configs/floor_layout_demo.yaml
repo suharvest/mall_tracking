@@ -14,32 +14,32 @@ floor:
     origin: [0, 0]
 
   zones:
-    entrance_atrium:
-      name: "Entrance Atrium"
+    west_plaza:
+      name: "West Plaza"
       rect: [[0.5, 0.5], [11.8, 15.5]]
       type: "hall"
       doors: [[0.5, 8.0], [11.8, 8.0]]
 
     central_corridor:
-      name: "Central Corridor"
+      name: "Central Overlap"
       rect: [[11.8, 3.4], [20.8, 12.6]]
       type: "corridor"
       doors: [[11.8, 8.0], [20.8, 8.0]]
 
-    east_promenade:
-      name: "East Promenade"
+    east_plaza:
+      name: "East Plaza"
       rect: [[20.8, 0.5], [29.5, 15.5]]
       type: "hall"
       doors: [[20.8, 8.0]]
 
     retail_bay_north:
-      name: "Retail Bay North"
+      name: "North Concourse"
       rect: [[11.8, 0.5], [20.8, 3.4]]
       type: "room"
       doors: []
 
     retail_bay_south:
-      name: "Retail Bay South"
+      name: "South Concourse"
       rect: [[11.8, 12.6], [20.8, 15.5]]
       type: "room"
       doors: []
@@ -50,10 +50,10 @@ floor:
       type: "bidirectional"
 
   overlap_regions:
-    atrium_corridor_overlap:
+    west_center_overlap:
       cameras: ["EntranceCam", "CorridorCam"]
-      area: [[10.6, 3.6], [12.6, 12.4]]
+      area: [[8.0, 3.8], [15.0, 12.0]]
 
-    corridor_promenade_overlap:
+    center_east_overlap:
       cameras: ["CorridorCam", "PromenadeCam"]
-      area: [[20.4, 3.6], [22.0, 12.4]]
+      area: [[15.0, 3.8], [21.5, 12.0]]

@@ -19,7 +19,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).parent))
 
 from mall_flow.utils import setup_logging, get_logger, config_manager
-from mall_flow.utils.config import validate_camera_sources
+from mall_flow.utils.config import resolve_fusion_feature_threshold, validate_camera_sources
 from mall_flow.api.async_main import app as fastapi_app, gateway as api_gateway
 
 _STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "rtmps://")
@@ -322,6 +322,33 @@ class AsyncPipeline:
         
         self.logger.info(f"摄像头 {camera_id} 帧生成器停止")
 
+    def _resolve_active_reid_backend(self) -> str:
+        """Resolve the active Re-ID backend name for calibrated default fusion thresholds."""
+        if self._use_backend_bundle and self.backend_bundle is not None:
+            from mall_flow.backends.base import HistogramReIDExtractor, ONNXReIDExtractor
+
+            ext = self.backend_bundle.reid_extractor
+            if isinstance(ext, HistogramReIDExtractor):
+                return "histogram"
+            if isinstance(ext, ONNXReIDExtractor):
+                return "onnx"
+            env_reid = (os.getenv("REID_BACKEND") or "").strip().lower()
+            if env_reid:
+                return env_reid
+            if self.board_arg:
+                from mall_flow.backends import load_board_config
+                try:
+                    bcfg = load_board_config(self.board_arg)
+                    reid_path = str(bcfg.get("reid_model_path", "")).lower()
+                    if "osnet" in reid_path:
+                        return "osnet"
+                    return str(bcfg.get("reid_backend", "model")).strip().lower()
+                except Exception:
+                    pass
+            return "model"
+        env_reid = (os.getenv("REID_BACKEND") or "").strip().lower()
+        return env_reid or "osnet"
+
     def initialize_backends(self) -> None:
         """显式指定 --backend/--board 时，在启动工作器前 fail-closed 初始化推理后端与局部跟踪器"""
         if not self._use_backend_bundle:
@@ -329,8 +356,8 @@ class AsyncPipeline:
         from mall_flow.backends import create_backend_bundle
         from mall_flow.detect.local_tracker import LocalTracker
 
-        confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
-        iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
+        confidence = float(config_manager.env_config.get("yolo_confidence", 0.4))
+        iou_threshold = float(config_manager.env_config.get("yolo_iou_threshold", 0.5))
         self.backend_bundle = create_backend_bundle(
             camera_configs=self.camera_config,
             backend=self.backend_arg,
@@ -339,12 +366,24 @@ class AsyncPipeline:
             iou_threshold=iou_threshold,
         )
         try:
-            self.optin_trackers = {cam_id: LocalTracker() for cam_id in self.camera_ids}
+            self.optin_trackers = {}
+            for cam_id in self.camera_ids:
+                trk = LocalTracker()
+                trk.track_high_thresh = max(trk.track_high_thresh, confidence)
+                trk.new_track_thresh = max(trk.new_track_thresh, confidence)
+                trk.track_low_thresh = min(
+                    trk.track_high_thresh,
+                    max(trk.track_low_thresh, round(confidence * 0.4, 3)),
+                )
+                self.optin_trackers[cam_id] = trk
         except Exception:
             self.backend_bundle.close()
             self.backend_bundle = None
             raise
-        self.logger.info(f"多平台推理后端初始化成功: {self.backend_bundle.backend_name}")
+        self.logger.info(
+            f"多平台推理后端初始化成功: {self.backend_bundle.backend_name} "
+            f"(yolo_confidence={confidence}, yolo_iou_threshold={iou_threshold})"
+        )
 
     async def detection_worker(self):
         """异步检测工作器 - 多模型路由"""
@@ -357,15 +396,15 @@ class AsyncPipeline:
                 from mall_flow.detect.yolo import YOLODetector
                 import torch
                 use_bundle = False
-                device_str = config_manager.env_config.get("REMOTE_TORCH_DEVICE", "cpu")
+                device_str = config_manager.env_config.get("torch_device", "cpu")
                 if device_str == "mps" and not torch.backends.mps.is_available():
                     self.logger.warning("MPS不可用，使用CPU")
                     device_str = "cpu"
                 device = torch.device(device_str)
                 self.logger.info(f"YOLO将使用设备: {device}")
 
-                confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
-                iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
+                confidence = float(config_manager.env_config.get("yolo_confidence", 0.4))
+                iou_threshold = float(config_manager.env_config.get("yolo_iou_threshold", 0.5))
 
                 detectors = {}
 
@@ -495,7 +534,7 @@ class AsyncPipeline:
                 extract_batch_fn = extractor.extract_batch
             else:
                 from mall_flow.reid.torchreid_extractor import TorchReidExtractor
-                device = config_manager.env_config.get("REID_DEVICE", "mps")
+                device = config_manager.env_config.get("reid_device", "mps")
                 extractor = TorchReidExtractor(
                     model_name="osnet_x0_5",
                     model_path="models/reid/osnet_x0_5_msmt17_combineall_256x128.pth",
@@ -579,20 +618,16 @@ class AsyncPipeline:
                 cid: cfg.get("adjacent_cameras", [])
                 for cid, cfg in self.camera_config.items()
             }
-            import os
-            adjacent_map = {
-                cid: cfg.get("adjacent_cameras", [])
-                for cid, cfg in self.camera_config.items()
-            }
-            adjacent_map = {
-                cid: cfg.get("adjacent_cameras", [])
-                for cid, cfg in self.camera_config.items()
-            }
             world_bounds = self.world_bounds
             fusion_cfg = config_manager.fusion_config
+            active_reid_backend = self._resolve_active_reid_backend()
+            feature_threshold = resolve_fusion_feature_threshold(
+                reid_backend=active_reid_backend,
+                fusion_cfg=fusion_cfg,
+            )
             fusion_core = AsyncFusionCore(
                 max_distance=float(os.getenv("FUSION_MAX_DISTANCE", fusion_cfg.get("max_position_error", 1.5))),
-                feature_threshold=float(os.getenv("FUSION_FEATURE_THRESHOLD", fusion_cfg.get("reid_threshold", 0.65))),
+                feature_threshold=feature_threshold,
                 spatial_weight=float(fusion_cfg.get("spatial_weight", 0.65)),
                 appearance_weight=float(fusion_cfg.get("appearance_weight", 0.35)),
                 min_hits=int(fusion_cfg.get("track_min_length", 3)),

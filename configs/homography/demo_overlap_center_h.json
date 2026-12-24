@@ -1,0 +1,31 @@
+{
+  "camera_id": "CorridorCam",
+  "license": "MIT (exact projective crop homography derived from CC0 DiagonalCrosswalkYongeDundas.webm onto neutral 30x16m demo floorplan)",
+  "crop_rect_1920x1080": [
+    528,
+    576,
+    864,
+    486
+  ],
+  "output_size": [
+    1280,
+    720
+  ],
+  "homography_matrix": [
+    [
+      0.010998504408060453,
+      0.003187972292191436,
+      7.960957178841308
+    ],
+    [
+      4.242951883358683e-19,
+      0.015089735516372795,
+      2.869017632241815
+    ],
+    [
+      3.477829412589085e-20,
+      0.0002125314861460957,
+      1.0
+    ]
+  ]
+}

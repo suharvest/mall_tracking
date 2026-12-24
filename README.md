@@ -2,7 +2,8 @@
 
 > **合规与资产范围说明（Commercial vs Research Archive）**
 > - 本仓库代码采用 **MIT** 许可，三层模型/素材许可清单详见 [LICENSES.md](LICENSES.md) 与 `configs/models_manifest.json` / `configs/demo_sources.csv`。
-> - 商用方案与默认容器演示（`docker-compose.jetson.yml` / `docker-compose.rk.yml`）使用 **Apache-2.0 YOLOX-Tiny + Intel OpenVINO `person-reidentification-retail-0287`（经项目负责人批准接入，可通过 `REID_BACKEND=histogram` 切换回零权重 MIT 外观直方图回退）**、`configs/cameras_demo.yaml`（CC0 / Public Domain 演示片）与原创 MIT 底图 `configs/floor_layout_demo.yaml`（`mall_flow/api/static/images/demo_floor_plan.png`）。
+> - 商用方案与默认容器演示（`docker-compose.jetson.yml` / `docker-compose.rk.yml`）使用 **Apache-2.0 YOLOX-Tiny + Intel OpenVINO `person-reidentification-retail-0287`（经项目负责人批准接入，可通过 `REID_BACKEND=histogram` 切换回零权重 MIT 外观直方图回退）**、`configs/cameras_demo.yaml`（CC0 演示片）与原创 MIT 底图 `configs/floor_layout_demo.yaml`（`mall_flow/api/static/images/demo_floor_plan.png`）。
+> - **默认离线演示透明说明 / Offline Demo Disclosure**：默认离线演示（`configs/cameras_demo.yaml` 与 `configs/demo_sources.csv`）由单一 **CC0 1.0** 公共领域广角实拍（Wikimedia Commons `File:DiagonalCrosswalkYongeDundas.webm`）按 **45%–50%** 物理视场重叠切分为 3 路同步虚拟子摄像头（`demo_overlap_{west,center,east}.mp4`）并配精确 2D 投影单应矩阵，用于在无 RTSP 现场设备时开箱演示真实跨镜融合与连续合并轨迹；生产部署请替换为实际多机位 RTSP 流与现场标定参数。（*The default offline demo splits a single CC0 wide-angle clip into 3 spatially overlapping virtual sub-cameras with exact projective homographies to demonstrate real multi-camera ID merging and continuous trajectories out of the box; replace with live multi-angle RTSP cameras and site calibration for production deployments.*）
 > - 仓库中保留的旧版 CITIC 资产（`mall_flow/api/static/images/floor_plan.png`、`configs/floor_layout.yaml`、`configs/homography/{HallWide,HallSeg,PC,PF,Showroom}_h.json`、`eval/datasets/citic_calibrated_bench.json`）衍生自 `GTEC-UDC/citic-mtmc-dataset`（**CC BY-NC-SA 4.0**），**仅作非商用研究与基准归档保留，不包含在商用方案的默认演示部署中**。
 
 基于多摄像头的实时人员追踪系统，采用**单进程异步流水线架构**，集成YOLOv8目标检测、ByteTrack多目标追踪、OSNet特征提取、多摄像头融合等技术，实现商场等场景的智能人流分析。
