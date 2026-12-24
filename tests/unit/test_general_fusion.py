@@ -295,3 +295,39 @@ async def test_expired_backlogged_observation_in_fusion_suite():
         frame_time=120.0,
     )
     assert len(r_exp.global_tracks) == 0 and len(core2.global_tracks) == 0
+
+
+@pytest.mark.asyncio
+async def test_lost_reacquisition_scales_with_calibrated_feature_threshold():
+    """Calibrated low threshold (0.25 for 0287) allows 0.30 re-ID reacquisition; high threshold (0.90 for histogram) blocks 0.73 false merge."""
+    f_base = _unit_vec(101)
+    ortho = _unit_vec(102)
+    ortho = ortho - np.dot(ortho, f_base) * f_base
+    ortho /= np.linalg.norm(ortho)
+
+    # 1) Signed 0287 mode (feature_threshold=0.25): cos=0.30 should reacquire lost track cleanly
+    f_030 = 0.30 * f_base + np.sqrt(1.0 - 0.30 ** 2) * ortho
+    core_0287 = AsyncFusionCore(max_distance=1.5, feature_threshold=0.25, min_hits=1, max_age_seconds=1.0)
+    r0 = await core_0287.process_observations([
+        AsyncCameraObservation("camA", 1, 1.0, [0, 0, 50, 100], [5.0, 5.0], f_base, 0.9)
+    ])
+    gid_orig = r0.id_mapping[("camA", 1)]
+    await core_0287.process_observations([], frame_time=2.5)
+    assert gid_orig in core_0287.lost_tracks
+    r1 = await core_0287.process_observations([
+        AsyncCameraObservation("camB", 2, 2.8, [0, 0, 50, 100], [5.3, 5.0], f_030, 0.9)
+    ])
+    assert r1.id_mapping[("camB", 2)] == gid_orig
+
+    # 2) Histogram mode (feature_threshold=0.90): unrelated pair with cos=0.73 must NOT reacquire
+    f_073 = 0.73 * f_base + np.sqrt(1.0 - 0.73 ** 2) * ortho
+    core_hist = AsyncFusionCore(max_distance=1.5, feature_threshold=0.90, min_hits=1, max_age_seconds=1.0)
+    h0 = await core_hist.process_observations([
+        AsyncCameraObservation("camA", 1, 1.0, [0, 0, 50, 100], [5.0, 5.0], f_base, 0.9)
+    ])
+    hist_orig = h0.id_mapping[("camA", 1)]
+    await core_hist.process_observations([], frame_time=2.5)
+    h1 = await core_hist.process_observations([
+        AsyncCameraObservation("camB", 2, 2.8, [0, 0, 50, 100], [5.3, 5.0], f_073, 0.9)
+    ])
+    assert h1.id_mapping[("camB", 2)] != hist_orig

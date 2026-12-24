@@ -209,12 +209,12 @@ class AsyncYOLORouter:
         
         # 设备配置
         self.device = torch.device(
-            config_manager.env_config.get("REMOTE_TORCH_DEVICE", "cpu")
+            config_manager.env_config.get("torch_device", "cpu")
         )
         
         # 检测参数
-        self.confidence = float(config_manager.env_config.get("YOLO_CONFIDENCE", 0.25))
-        self.iou_threshold = float(config_manager.env_config.get("YOLO_IOU_THRESHOLD", 0.5))
+        self.confidence = float(config_manager.env_config.get("yolo_confidence", 0.4))
+        self.iou_threshold = float(config_manager.env_config.get("yolo_iou_threshold", 0.5))
         
         self.logger.info(f"YOLO路由器初始化: 设备={self.device}, 置信度={self.confidence}")
     

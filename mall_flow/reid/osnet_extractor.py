@@ -261,7 +261,7 @@ class OSNetFeatureExtractor:
         """
         # 设置设备
         if device is None:
-            device = config_manager.env_config.get("REID_DEVICE", "mps")
+            device = config_manager.env_config.get("reid_device", "mps")
         
         # 检查设备可用性
         if device == "cuda" and not torch.cuda.is_available():
@@ -273,7 +273,7 @@ class OSNetFeatureExtractor:
         self.logger = get_logger("osnet_extractor")
         
         # 批处理配置
-        self.batch_size = int(config_manager.env_config.get("REID_BATCH_SIZE", 8))
+        self.batch_size = int(config_manager.env_config.get("reid_batch_size", 8))
         
         # 构建OSNet x0.5模型
         self.model = osnet_x0_5(feature_dim=512)

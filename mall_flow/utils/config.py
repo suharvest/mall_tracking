@@ -79,6 +79,46 @@ def load_config(config_path: str) -> Dict[str, Any]:
         return yaml.safe_load(f)
 
 
+# Per-Re-ID-backend calibrated default fusion similarity thresholds:
+# - model / onnx (OpenVINO person-reidentification-retail-0287): signed L2 embeddings
+#   (CITIC capture1 cross-camera sweep: diff_mean=0.085, same_mean=0.178, ROC-AUC=0.698;
+#   0.25 gives +28.4% IDF1 and -23.8% IDSW vs 0.70 while keeping ~3x margin over diff_mean).
+# - histogram (HistogramReIDExtractor): non-negative HSV/LBP histograms where unrelated
+#   persons average ~0.734 cosine similarity (ROC-AUC=0.533); 0.90 with spatial gating
+#   cuts cross-camera false merges by 75% (4 -> 1) and raises purity from 53.8% -> 81.8%.
+# - osnet / legacy default: 0.65.
+DEFAULT_REID_THRESHOLDS_BY_BACKEND: Dict[str, float] = {
+    "model": 0.25,
+    "onnx": 0.25,
+    "histogram": 0.90,
+    "osnet": 0.65,
+}
+
+
+def resolve_fusion_feature_threshold(
+    reid_backend: Optional[str] = None,
+    fusion_cfg: Optional[Mapping[str, Any]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> float:
+    """Resolve AsyncFusionCore feature_threshold without ever overriding explicit user config.
+
+    Precedence:
+      1. Explicit non-empty FUSION_FEATURE_THRESHOLD environment variable
+      2. Explicit non-null fusion.reid_threshold in camera YAML config
+      3. Backend-calibrated default from DEFAULT_REID_THRESHOLDS_BY_BACKEND
+    """
+    source = os.environ if env is None else env
+    raw_env = (source.get("FUSION_FEATURE_THRESHOLD") or "").strip()
+    if raw_env:
+        return float(raw_env)
+
+    if isinstance(fusion_cfg, Mapping) and fusion_cfg.get("reid_threshold") is not None:
+        return float(fusion_cfg["reid_threshold"])
+
+    backend_key = (reid_backend or source.get("REID_BACKEND") or "").strip().lower()
+    return float(DEFAULT_REID_THRESHOLDS_BY_BACKEND.get(backend_key, 0.65))
+
+
 def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
     """加载环境变量配置"""
     if Path(env_file).exists():
@@ -98,8 +138,11 @@ def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
         
         # 算法参数
         "yolo_confidence": float(os.getenv("YOLO_CONFIDENCE", "0.4")),
+        "yolo_iou_threshold": float(os.getenv("YOLO_IOU_THRESHOLD", "0.5")),
         
         # ReID配置
+        "reid_device": os.getenv("REID_DEVICE", os.getenv("REMOTE_TORCH_DEVICE", "cpu")),
+        "reid_batch_size": int(os.getenv("REID_BATCH_SIZE", "8")),
         "reid_threshold": float(os.getenv("REID_THRESHOLD", "0.55")),
         "reid_max_distance": float(os.getenv("REID_MAX_DISTANCE", "5.0")),
         "reid_time_window": float(os.getenv("REID_TIME_WINDOW", "1.0")),
@@ -110,6 +153,7 @@ def get_env_config(env_file: str = "configs/system.env") -> Dict[str, Any]:
         "dwelling_time_threshold": float(os.getenv("DWELLING_TIME_THRESHOLD", "10.0")),
         
         # 性能配置
+        "processing_fps": int(os.getenv("PROCESSING_FPS", "8")),
         "max_queue_size": int(os.getenv("MAX_QUEUE_SIZE", "100")),
         "frame_drop_strategy": os.getenv("FRAME_DROP_STRATEGY", "latest_only"),
         "buffer_duration": int(os.getenv("BUFFER_DURATION", "30")),

@@ -445,10 +445,10 @@ class AsyncFusionCore:
                     spatial_score = 1.0 - (dist / max(reachable, 1e-6))
 
                     if feat_sim is not None:
-                        # 有 Re-ID 特征时必须外观基本一致，禁止盲目位置复用
-                        if feat_sim < max(0.50, self.feature_threshold - 0.10):
+                        # 有 Re-ID 特征时必须外观基本一致，禁止盲目位置复用（随 feature_threshold 缩放）
+                        if feat_sim < max(0.10, self.feature_threshold - 0.10):
                             continue
-                        score = 0.45 * spatial_score + 0.55 * feat_sim
+                        score = 0.45 * spatial_score + 0.55 * max(0.0, feat_sim)
                     else:
                         score = 0.8 * spatial_score if dt <= 3.0 else 0.0
                 else:
@@ -515,7 +515,7 @@ class AsyncFusionCore:
 
             if feat_sim is not None:
                 score = self.spatial_weight * spatial_score + self.appearance_weight * max(0.0, feat_sim)
-                if feat_sim < 0.35:
+                if feat_sim < max(0.08, self.feature_threshold - 0.15):
                     score *= 0.45
                 return float(np.clip(score, 0.0, 1.0))
 
@@ -658,7 +658,7 @@ class AsyncFusionCore:
                     if ta.ema_feature.shape != tb.ema_feature.shape:
                         continue
                     feat_sim = _cosine_similarity(ta.ema_feature, tb.ema_feature)
-                    if feat_sim is None or feat_sim < 0.50:
+                    if feat_sim is None or feat_sim < max(0.15, self.feature_threshold - 0.10):
                         continue
 
                 # 保留较老/观测更充分的轨迹 gid_a，合并 gid_b（保留有效外观特征）
