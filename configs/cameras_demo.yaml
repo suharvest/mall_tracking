@@ -3,83 +3,88 @@
 #   CAMERAS_CONFIG=configs/cameras_demo.yaml FLOOR_LAYOUT_CONFIG=configs/floor_layout_demo.yaml \
 #     BOARD=jetson_orin_compliant python3 run_pipeline.py
 #
-# Override stream URLs with RTSP cameras (H.264 recommended):
+# Offline Demo Disclosure:
+#   The default offline clips (demo_overlap_{west,center,east}.mp4) are derived from a single
+#   CC0 Public Domain wide-angle video (Wikimedia Commons File:DiagonalCrosswalkYongeDundas.webm)
+#   split into 3 spatially overlapping virtual sub-cameras (45%-50% FOV overlap) with exact
+#   projective ground-plane homographies to demonstrate real multi-camera merging out of the box.
+#
+# Override stream URLs with live RTSP cameras (H.264 recommended) for production deployments:
 #   Uniview  : rtsp://admin:password@192.168.1.64:554/media/video1
 #   Hikvision: rtsp://admin:password@192.168.1.64:554/Streaming/Channels/101
 #   Dahua    : rtsp://admin:password@192.168.1.64:554/cam/realmonitor?channel=1&subtype=0
-#
-# For local MP4 playback inside Docker, mount ./data:/opt/mall_tracking/data:ro
-# with the CC0 / Public Domain demo clips listed in configs/demo_sources.csv.
 
 cameras:
   EntranceCam:
-    name: "Entrance Atrium"
-    url: "${DEMO_CAM1_URL:-data/demo/demo_entrance_foodcourt.mp4}"
+    name: "West Plaza (Cam 1)"
+    url: "${DEMO_CAM1_URL:-data/demo/demo_overlap_west.mp4}"
     fps: 10
     loop: true
     model_key: "yolox_tiny"
-    position: [1.2, 8.0, 3.0]
+    position: [4.0, 14.5, 4.0]
     image:
       width: 1280
       height: 720
       roi: [[0, 0], [1280, 720]]
     visibility_polygon: [
-      [1.0, 1.0],
-      [12.6, 1.0],
-      [12.6, 15.0],
-      [1.0, 15.0]
+      [0.2, 3.8],
+      [15.0, 3.8],
+      [15.0, 12.2],
+      [1.5, 12.2]
     ]
     adjacent_cameras: ["CorridorCam"]
-    calibration_quality: 0.90
-    homography_path: "configs/homography/demo_entrance_h.json"
+    calibration_quality: 0.95
+    homography_path: "configs/homography/demo_overlap_west_h.json"
 
   CorridorCam:
-    name: "Central Corridor"
-    url: "${DEMO_CAM2_URL:-data/demo/demo_corridor_market.mp4}"
+    name: "Central Overlap (Cam 2)"
+    url: "${DEMO_CAM2_URL:-data/demo/demo_overlap_center.mp4}"
     fps: 10
     loop: true
     model_key: "yolox_tiny"
-    position: [16.0, 3.6, 2.8]
+    position: [15.0, 14.5, 4.0]
     image:
       width: 1280
       height: 720
       roi: [[0, 0], [1280, 720]]
     visibility_polygon: [
-      [10.6, 3.6],
-      [22.0, 3.6],
-      [22.0, 12.4],
-      [10.6, 12.4]
+      [8.06, 3.8],
+      [21.94, 3.8],
+      [21.1, 11.91],
+      [8.9, 11.91]
     ]
     adjacent_cameras: ["EntranceCam", "PromenadeCam"]
-    calibration_quality: 0.90
-    homography_path: "configs/homography/demo_corridor_h.json"
+    calibration_quality: 0.95
+    homography_path: "configs/homography/demo_overlap_center_h.json"
 
   PromenadeCam:
-    name: "East Promenade"
-    url: "${DEMO_CAM3_URL:-data/demo/demo_promenade_street.mp4}"
+    name: "East Plaza (Cam 3)"
+    url: "${DEMO_CAM3_URL:-data/demo/demo_overlap_east.mp4}"
     fps: 10
     loop: true
     model_key: "yolox_tiny"
-    position: [28.8, 8.0, 3.5]
+    position: [26.0, 14.5, 4.0]
     image:
       width: 1280
       height: 720
       roi: [[0, 0], [1280, 720]]
     visibility_polygon: [
-      [20.4, 1.0],
-      [29.2, 1.0],
-      [29.2, 15.0],
-      [20.4, 15.0]
+      [15.0, 3.8],
+      [29.8, 3.8],
+      [28.5, 12.2],
+      [15.0, 12.2]
     ]
     adjacent_cameras: ["CorridorCam"]
-    calibration_quality: 0.90
-    homography_path: "configs/homography/demo_promenade_h.json"
+    calibration_quality: 0.95
+    homography_path: "configs/homography/demo_overlap_east_h.json"
 
 fusion:
-  max_position_error: 2.0
+  max_position_error: 1.5
   max_speed: 2.5
   max_acceleration: 3.0
-  reid_threshold: 0.65
+  # reid_threshold: omitted by default so calibrated per-backend defaults apply
+  #   (OpenVINO 0287 model/onnx: 0.25; zero-weight histogram: 0.90; legacy osnet: 0.65).
+  #   Uncomment here or set FUSION_FEATURE_THRESHOLD env var to explicitly override.
   spatial_weight: 0.6
   appearance_weight: 0.4
   observation_buffer_size: 2.0

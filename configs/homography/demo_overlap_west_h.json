@@ -1,0 +1,31 @@
+{
+  "camera_id": "EntranceCam",
+  "license": "MIT (exact projective crop homography derived from CC0 DiagonalCrosswalkYongeDundas.webm onto neutral 30x16m demo floorplan)",
+  "crop_rect_1920x1080": [
+    0,
+    540,
+    960,
+    540
+  ],
+  "output_size": [
+    1280,
+    720
+  ],
+  "homography_matrix": [
+    [
+      0.012360668789808918,
+      0.003582802547770701,
+      -0.8216560509554145
+    ],
+    [
+      4.768441323972817e-19,
+      0.016958598726114653,
+      2.087898089171975
+    ],
+    [
+      3.9085584622728016e-20,
+      0.00023885350318471338,
+      1.0
+    ]
+  ]
+}

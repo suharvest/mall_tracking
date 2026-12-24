@@ -297,6 +297,7 @@ def test_compliant_board_profiles_and_demo_configs_load(monkeypatch):
     assert (REPO_ROOT / "mall_flow/api/static/images/demo_floor_plan.png").is_file()
 
     # Verify demo homographies project image centers cleanly inside demo floor bounds
+    # AND shared source ground points agree across overlapping virtual cameras (< 1e-4 m)
     import mall_flow.calib.projector as proj_mod
     monkeypatch.setattr(proj_mod, "config_manager", cm)
     projector = CoordinateProjector()
@@ -306,6 +307,25 @@ def test_compliant_board_profiles_and_demo_configs_load(monkeypatch):
         (wx, wy), cov, q = res
         assert 0.0 <= wx <= 30.0 and 0.0 <= wy <= 16.0
         assert cov.shape == (2, 2) and 0.0 < q <= 1.0
+
+    # Verify exact crop-homography consistency across overlapping pairs
+    for src_pt, pair in (
+        ((740.0, 800.0), ("EntranceCam", "CorridorCam")),
+        ((1180.0, 800.0), ("CorridorCam", "PromenadeCam")),
+    ):
+        pts = []
+        for cam_id in pair:
+            h_path = REPO_ROOT / cams[cam_id]["homography_path"]
+            h_meta = json.loads(h_path.read_text(encoding="utf-8"))
+            x0, y0, cw, ch = h_meta["crop_rect_1920x1080"]
+            ow, oh = h_meta["output_size"]
+            uc = (src_pt[0] - x0) * (ow / cw)
+            vc = (src_pt[1] - y0) * (oh / ch)
+            wpos = projector.project_to_world((uc - 10, vc - 40, uc + 10, vc), cam_id)
+            assert wpos is not None
+            pts.append(wpos)
+        err = float(np.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]))
+        assert err < 1e-4, f"Overlap projection mismatch {pair}: {err}m"
 
     # Verify demo_sources.csv records only CC0 / Public domain videos with 64-hex SHA256
     sources_csv = REPO_ROOT / "configs" / "demo_sources.csv"
