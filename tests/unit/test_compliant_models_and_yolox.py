@@ -454,7 +454,7 @@ def test_default_manifest_compliant_entries_and_blocks():
         assert len(dv["sha256"]) == 64
         assert int(dv["bytes"]) > 0
         assert dv["url"].startswith(
-            "https://sensecraft-statics.seeed.cc/solution-app/mall_customer_flow/v1.0.1/demo-videos/"
+            "https://sensecraft-statics.seeed.cc/solution-app/mall_customer_flow/v1.0.3/demo-videos/"
         )
 
     for ov_id in (
